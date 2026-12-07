@@ -117,8 +117,19 @@ function standsGeometry(N, gaps) {
 }
 
 function crowdMesh(count, gaps, palette) {
-  const body = new THREE.BoxGeometry(0.46, 0.5, 0.3).translate(0, 0.25, 0).toNonIndexed();
-  const head = new THREE.BoxGeometry(0.2, 0.22, 0.2).translate(0, 0.63, 0.02).toNonIndexed();
+  // only the faces the pitch can see: +x, -x, +y and the front (+z); saves a third of the triangles
+  const visible = (g) => {
+    const out = new THREE.BufferGeometry();
+    for (const name of ['position', 'normal']) {
+      const a = g.getAttribute(name).array, sz = 18;
+      const keep = new Float32Array(sz * 4);
+      keep.set(a.subarray(0, sz * 3), 0); keep.set(a.subarray(sz * 4, sz * 5), sz * 3);
+      out.setAttribute(name, new THREE.BufferAttribute(keep, 3));
+    }
+    return out;
+  };
+  const body = visible(new THREE.BoxGeometry(0.46, 0.5, 0.3).translate(0, 0.25, 0).toNonIndexed());
+  const head = visible(new THREE.BoxGeometry(0.2, 0.22, 0.2).translate(0, 0.63, 0.02).toNonIndexed());
   const geo = new THREE.BufferGeometry();
   const merge = (name) => { const a = body.getAttribute(name).array, b = head.getAttribute(name).array; const out = new Float32Array(a.length + b.length); out.set(a); out.set(b, a.length); return out; };
   geo.setAttribute('position', new THREE.BufferAttribute(merge('position'), 3));
@@ -253,7 +264,7 @@ export class Stadium {
     root.add(roof);
     // crowd
     const pal = opts.crowdColors || ['#1f4fb8', '#ff8c1a', '#f2c230', '#0b5d3b', '#ffffff', '#d8d8d8', '#222222', '#e0303f', '#3a7bd5', '#f5e6c8'];
-    this.crowd = crowdMesh(q === 'low' ? 3000 : q === 'med' ? 6500 : 11000, gaps, pal);
+    this.crowd = crowdMesh(q === 'low' ? 2400 : q === 'med' ? 5200 : 9500, gaps, pal);
     root.add(this.crowd);
     this.dimMats.push(this.crowd.material);
     // sight screens

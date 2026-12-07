@@ -17,6 +17,12 @@ const T = {
   caughtDive: ['WHAT A CATCH! {f} flies through the air and clings on!', 'Stunner! {f} dives full length and holds it!'],
   cAndB: ['Caught and bowled! {w} takes a sharp return catch.'],
   lbw: ['Big appeal... and the finger goes up! {b} is LBW.', 'Trapped in front! {w} gets the decision.'],
+  stumped: ['STUMPED! {b} danced down, missed, and {f} whips the bails off.', 'Lightning glovework from {f}! {b} is stranded and stumped.', '{b} came charging, {w} saw him coming. Stumped!'],
+  specialSix: ['What a {s}! {b} sends it into the stands.', 'Outrageous! The {s} from {b} goes all the way.', 'You cannot bowl there to {b}. {s}, six!'],
+  specialFour: ['Cheeky {s} from {b}, and it races away for four.', 'Improvised brilliance! {b} plays the {s} for four.', 'The {s} comes off! Four more for {b}.'],
+  specialMiss: ['{b} tried the {s} and missed completely.', 'Too cute from {b}. The {s} finds nothing but air.'],
+  chargeSix: ['{b} skips down the track and launches it! SIX!', 'Down the pitch, over the top. {b} goes big!'],
+  bowlerRead: ['{w} saw {b} coming and dragged it wide.'],
   runout: ['Direct hit! {b} is short of his ground. Run out!', 'Mix-up in the middle and {b} has to walk. Run out!', 'Brilliant work from {f}, {b} is run out!'],
   drop: ['Dropped! {f} puts down a chance.', "That's gone to ground! {f} will want that one back."],
   dot: ['Solid in defence from {b}.', 'Good ball, {b} watchful.', 'Dot ball. {w} keeps it tight.', 'Straight to the fielder, no run.', '{b} blocks it back to the bowler.'],
@@ -46,11 +52,13 @@ export function commentary(o, ctx) {
     if (wk.kind === 'bowled') k = wk.playedOn ? 'playedOn' : 'bowled';
     else if (wk.kind === 'caught') k = wk.keeper ? 'caughtBehind' : wk.cb ? 'cAndB' : ctx.dive ? 'caughtDive' : 'caught';
     else if (wk.kind === 'lbw') k = 'lbw';
+    else if (wk.kind === 'stumped') k = 'stumped';
     else k = 'runout';
   } else if (o.wide) k = 'wide';
   else if (o.noBall) k = 'noball';
-  else if (o.boundary === 6) k = 'six';
-  else if (o.boundary === 4) k = o.shot && o.shot.type === 'edge' ? 'edgeFour' : 'four';
+  else if (o.boundary === 6) k = o.shot && o.shot.special && o.shot.type === 'hit' ? 'specialSix' : o.charged && o.shot && o.shot.type === 'hit' ? 'chargeSix' : 'six';
+  else if (o.boundary === 4) k = o.shot && o.shot.type === 'edge' ? 'edgeFour' : o.shot && o.shot.special ? 'specialFour' : 'four';
+  else if (o.beaten && o.shot && o.shot.special) k = 'specialMiss';
   else if (o.runs >= 3) k = 'three';
   else if (o.runs === 2) k = 'two';
   else if (o.runs === 1) k = 'one';

@@ -14,7 +14,7 @@ mkdir -p $R/source && cp -r src tpl build.mjs $R/source/ && mkdir -p $R/source/s
 cat > $R/source/package.json <<'PKG'
 {
   "name": "maidaan-cricket",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": { "build": "node build.mjs" },

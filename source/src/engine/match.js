@@ -229,6 +229,57 @@ export class Match {
     return best;
   }
 
+  // ---------- save / resume ----------
+  // Plain JSON: players and teams are stored by id/code and re-linked on load.
+  toSave() {
+    const id = (p) => (p ? p.id : null);
+    const c = this.cfg;
+    return {
+      v: 1,
+      cfg: { ...c, teams: c.teams.map((t) => t.code), challenge: c.challenge ? { id: c.challenge.id, single: !!c.challenge.single } : null },
+      innings: this.innings.map((I) => ({
+        ...I, bat: undefined, bowl: undefined,
+        batters: I.batters.map((b) => ({ ...b, p: b.p.id, out: b.out ? { ...b.out, bowler: id(b.out.bowler), fielder: id(b.out.fielder) } : null })),
+        bowlers: [...I.bowlers.values()].map((st) => ({ ...st, p: st.p.id })),
+        bowler: id(I.bowler), lastBowler: id(I.lastBowler),
+        overHist: I.overHist.map((o) => ({ ...o, bowler: id(o.bowler) })),
+        fow: I.fow.map((f) => ({ ...f, p: id(f.p) })),
+        catches: [...I.catches.entries()],
+      })),
+      tossWinner: this.tossWinner, tossChoice: this.tossChoice,
+    };
+  }
+  static fromSave(s, byCode, challengeById) {
+    const teams = s.cfg.teams.map(byCode);
+    if (teams.some((t) => !t)) return null;
+    const cfg = { ...s.cfg, teams };
+    if (s.cfg.challenge) {
+      const ch = challengeById(s.cfg.challenge.id);
+      if (!ch) return null;
+      cfg.challenge = { ...ch, single: s.cfg.challenge.single };
+    } else delete cfg.challenge;
+    const m = new Match(cfg);
+    const P = new Map();
+    for (const t of teams) for (const p of t.players) P.set(p.id, p);
+    const pl = (i) => (i == null ? null : P.get(i) || null);
+    m.innings = s.innings.map((I) => ({
+      ...I, bat: teams[I.batIdx], bowl: teams[I.bowlIdx],
+      batters: I.batters.map((b) => ({ ...b, p: pl(b.p), out: b.out ? { ...b.out, bowler: pl(b.out.bowler), fielder: pl(b.out.fielder) } : null })),
+      bowlers: new Map(I.bowlers.map((st) => [st.p, { ...st, p: pl(st.p) }])),
+      bowler: pl(I.bowler), lastBowler: pl(I.lastBowler),
+      overHist: I.overHist.map((o) => ({ ...o, bowler: pl(o.bowler) })),
+      fow: I.fow.map((f) => ({ ...f, p: pl(f.p) })),
+      catches: new Map(I.catches || []),
+    }));
+    if (m.innings.some((I) => I.batters.some((b) => !b.p))) return null;
+    m.tossWinner = s.tossWinner ?? null; m.tossChoice = s.tossChoice ?? null;
+    return m;
+  }
+  inningsOver(inn = this.inn) {
+    if (this.cfg.nets) return false;
+    return inn.wkts >= 10 || inn.balls >= inn.overs * 6 || (inn.target != null && inn.runs >= inn.target);
+  }
+
   // AI aggression for the batting side (0..1)
   aggression(inn = this.inn) {
     const bl = this.ballsLeft(inn);

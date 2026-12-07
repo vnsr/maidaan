@@ -36,8 +36,48 @@ export function timingClass(e, win = 1) {
   return e < 0 ? 'tooEarly' : 'tooLate';
 }
 
-export function shotName(theta, kind, front, spin) {
+// ---------- special shots ----------
+export const SPECIALS = {
+  helicopter: { name: 'helicopter shot', range: [-70, 12] },
+  insideOut: { name: 'inside-out loft', range: [18, 58] },
+  reverse: { name: 'reverse sweep', range: [72, 122] },
+  ramp: { name: 'ramp', range: [122, 158] },
+  scoop: { name: 'scoop', range: [162, 198] },
+  paddle: { name: 'paddle sweep', range: [-152, -118] },
+  slogSweep: { name: 'slog sweep', range: [-108, -62] },
+};
+// which special a swipe direction means (field angle, + = off side)
+export function specialFor(theta, spin) {
   const a = Math.abs(theta);
+  if (a > 152) return 'scoop';
+  if (theta >= 118) return 'ramp';
+  if (theta >= 62) return 'reverse';
+  if (theta >= 16) return 'insideOut';
+  if (theta >= -62) return 'helicopter';
+  if (theta >= -115) return spin ? 'slogSweep' : 'helicopter';
+  return 'paddle';
+}
+// how well a special suits the ball (0..1): h = height at contact, front = pitched up, offDist = line (+ = off side)
+export function specialSuit(sp, h, front, offDist, spin) {
+  const full = front && h < 0.95, yorker = front && h < 0.3;
+  switch (sp) {
+    case 'helicopter': return (yorker ? 1 : full ? 0.78 : h < 1.25 ? 0.45 : 0.25) * (offDist < 0.15 ? 1 : offDist < 0.45 ? 0.75 : 0.45);
+    case 'scoop': return spin ? 0.3 : (full ? 0.92 : h < 1.4 ? 0.62 : 0.3) * (Math.abs(offDist) < 0.35 ? 1 : 0.6);
+    case 'ramp': return spin ? 0.32 : (front ? 0.58 : h < 1.7 ? 0.9 : 0.5) * (offDist > -0.05 ? 1 : 0.6);
+    case 'paddle': return (spin ? (front ? 0.92 : 0.6) : (full ? 0.72 : 0.42)) * (offDist < 0.35 ? 1 : 0.55);
+    case 'reverse': return (spin ? (front ? 0.92 : 0.65) : (full ? 0.45 : 0.32)) * (offDist > -0.2 ? 1 : 0.6);
+    case 'insideOut': return (spin ? (front ? 0.84 : 0.55) : (full ? 0.74 : 0.45)) * (offDist < 0.2 ? 1 : 0.65);
+    case 'slogSweep': return (spin ? (front ? 0.8 : 0.5) : (full ? 0.45 : 0.3)) * (offDist < 0.25 ? 1 : 0.6);
+    default: return 0.5;
+  }
+}
+
+export function shotName(theta, kind, front, spin, special, lofted) {
+  const a = Math.abs(theta);
+  if (kind === 'special') {
+    const n = (SPECIALS[special] || {}).name || 'improvised shot';
+    return lofted && (special === 'reverse' || special === 'paddle') ? `lofted ${n}` : n;
+  }
   if (kind === 'defend') return front ? 'forward defence' : 'back-foot defence';
   if (kind === 'push') {
     if (theta >= 100) return 'dab';
@@ -105,7 +145,7 @@ export function suitability(theta, kind, offDist, h, front, spin) {
 
 // Resolve bat-ball contact.
 // shot {kind, theta}, e = timing error (s, + late), ballAt {x,y,z,vx,vy,vz}, del (delivery), bat (player), win (difficulty multiplier)
-export function resolveShot({ shot, e, ballAt, del, bat, front, win = 1 }) {
+export function resolveShot({ shot, e, ballAt, del, bat, front, win = 1, charged = false }) {
   const offSign = del.offSign;
   const cls = timingClass(e, win * (shot.kind === 'defend' ? 1.6 : shot.kind === 'push' ? 1.25 : 1));
   const offDist = ballAt.x * offSign;
@@ -115,8 +155,11 @@ export function resolveShot({ shot, e, ballAt, del, bat, front, win = 1 }) {
   const spin = !del.pace;
   const kind = shot.kind;
   const theta = shot.theta ?? (kind === 'defend' ? 0 : 0);
-  const suit = suitability(theta, kind, offDist, h, front, spin);
-  const mov = del.movement || 0;
+  // dancing down smothers the movement; a ball dragged short punishes it
+  const mov = (del.movement || 0) * (charged ? 0.5 : 1);
+  const cBonus = !charged ? 0 : h < 1.05 ? 0.18 : -0.25;
+  if (kind === 'special') return resolveSpecial({ shot, e, cls, ballAt, del, bat, front, win, offDist, h, skill, inSpeed, spin, mov, cBonus });
+  const suit = clamp(suitability(theta, kind, offDist, h, front, spin) + (kind === 'loft' || kind === 'ground' ? cBonus : 0), 0, 1);
   const base = { timing: cls, suit, theta, kind, name: shotName(theta, kind, front, spin), offDist, h };
 
   if (cls === 'tooEarly' || cls === 'tooLate') {
@@ -191,6 +234,64 @@ export function resolveShot({ shot, e, ballAt, del, bat, front, win = 1 }) {
   };
 }
 
+function edgeVel(th, spd, el, offSign) {
+  const d = thetaDir(th, offSign), c = Math.cos(el * DEG);
+  return { x: d.x * c * spd, y: Math.sin(el * DEG) * spd, z: d.z * c * spd };
+}
+
+// Special shots: big reward when the ball suits them, real danger when it doesn't.
+function resolveSpecial({ shot, e, cls, ballAt, del, bat, front, win, offDist, h, skill, inSpeed, spin, mov, cBonus = 0 }) {
+  const sp = shot.special;
+  const offSign = del.offSign;
+  const S = SPECIALS[sp] || SPECIALS.helicopter;
+  const big = sp === 'helicopter' || sp === 'insideOut' || sp === 'slogSweep';
+  const suit = clamp(specialSuit(sp, h, front, offDist, spin) + (skill - 0.75) * 0.25 + (big ? cBonus * 0.5 : Math.min(0, cBonus)), 0.05, 1);
+  let theta = clamp(shot.theta ?? (S.range[0] + S.range[1]) / 2, S.range[0], S.range[1]);
+  if (sp === 'scoop') theta = shot.theta < 0 ? clamp(-Math.abs(shot.theta), -198, -162) : clamp(Math.abs(shot.theta), 162, 198);
+  const lofted = !!shot.loft;
+  const base = { timing: cls, suit, theta, kind: 'special', special: sp, name: shotName(theta, 'special', front, spin, sp, lofted), offDist, h };
+  if (cls === 'tooEarly' || cls === 'tooLate') {
+    if (chance(0.22 + mov * 0.2)) return specialEdge('top');
+    return { ...base, type: 'miss', beaten: true };
+  }
+  const pBeat = (1 - suit) * 0.24 + mov * 0.05 - skill * 0.03 + (cls === 'early' || cls === 'late' ? 0.06 : 0);
+  if (chance(clamp(pBeat, 0.02, 0.55))) return { ...base, type: 'miss', beaten: true };
+  const pEdge = ({ perfect: 0.03, good: 0.07, early: 0.16, late: 0.18 })[cls] + (1 - suit) * 0.22 + mov * 0.05 - skill * 0.04;
+  if (chance(clamp(pEdge, 0.02, 0.6))) {
+    const et = sp === 'scoop' || sp === 'ramp' || sp === 'paddle' ? pick(['thin', 'top', 'top']) : sp === 'reverse' ? pick(['thick', 'top']) : pick(['top', 'top', 'thick']);
+    return specialEdge(et);
+  }
+  function specialEdge(et) {
+    let th, spd, el;
+    if (et === 'top') {
+      th = sp === 'scoop' ? rand(170, 190) * (Math.random() < 0.5 ? 1 : -1) : sp === 'reverse' || sp === 'ramp' ? rand(110, 165) : sp === 'paddle' ? -rand(130, 175) : theta + randn() * 22;
+      spd = rand(12, 21); el = rand(55, 78);
+    } else if (et === 'thin') { th = (sp === 'paddle' ? -1 : 1) * rand(150, 176); spd = Math.max(13, inSpeed * rand(0.5, 0.75)); el = rand(4, 22); }
+    else { th = rand(100, 150); spd = rand(10, 20); el = rand(-4, 18); }
+    return { ...base, type: 'edge', edge: et, theta: th, vel: edgeVel(th, spd, el, offSign), quality: 0, skied: et === 'top' };
+  }
+  const tf = { perfect: 1, good: 0.86, early: 0.6, late: 0.6 }[cls];
+  const Q = tf * (0.5 + 0.5 * suit) * (0.85 + 0.15 * skill);
+  const pw = clamp((bat.pow ?? bat.bat) / 100, 0.1, 1);
+  const P = 0.66 + 0.34 * pw ** 1.5;
+  const W = TIMING.good * win;
+  let th = theta + clamp(e / W, -2.4, 2.4) * 8 * (theta >= -8 ? 1 : -1) + randn() * (1 - Q) * 10;
+  let spd, el;
+  switch (sp) {
+    case 'helicopter': spd = (21 + 20 * Q) * P * rand(0.92, 1.06); el = 30 + randn() * 4 - (1 - Q) * 8; break;
+    case 'insideOut': spd = (20.5 + 19.5 * Q) * P * rand(0.92, 1.06); el = 28 + randn() * 4 - (1 - Q) * 8; break;
+    case 'slogSweep': spd = (20 + 19 * Q) * P * rand(0.92, 1.06); el = 28 + randn() * 4 - (1 - Q) * 9; break;
+    case 'scoop': spd = (spin ? 13 : inSpeed * (0.55 + 0.3 * Q)) * rand(0.92, 1.06); el = 34 + randn() * 5 - (1 - Q) * 12; break;
+    case 'ramp': spd = (spin ? 13 : inSpeed * (0.7 + 0.3 * Q)) * rand(0.92, 1.06); el = 27 + randn() * 4 - (1 - Q) * 8; break;
+    case 'paddle': spd = (spin ? 13 + 11 * Q : inSpeed * (0.45 + 0.3 * Q) + 4) * rand(0.9, 1.08); el = lofted ? 26 + randn() * 4 : clamp(2 + randn() * 3, -4, 9); break;
+    case 'reverse': spd = (13 + 16 * Q) * (lofted ? P * 1.22 : 1) * rand(0.9, 1.08); el = lofted ? 27 + randn() * 4 - (1 - Q) * 7 : clamp(2 + randn() * 3, -4, 9); break;
+    default: spd = 18; el = 20;
+  }
+  if ((cls === 'early' || cls === 'late') && el > 20 && chance(0.3)) { el = rand(55, 72); spd *= 0.6; base.skied = true; }
+  th = clamp(th, -200, 200);
+  return { ...base, type: 'hit', theta: th, quality: Q, power: spd, vel: edgeVel(th, spd, el, offSign) };
+}
+
 // ---------- AI batting ----------
 // fielders: [{x,z,deep}] world positions; striker stumps origin for angles
 function gapAdjust(theta, fielders, offSign, lofted) {
@@ -210,6 +311,12 @@ function gapAdjust(theta, fielders, offSign, lofted) {
     if (score > bestScore) { bestScore = score; best = t; }
   }
   return best;
+}
+
+function weightedPick(list) {
+  let t = list.reduce((a, [, w]) => a + w, 0) * Math.random();
+  for (const [k, w] of list) { if ((t -= w) <= 0) return k; }
+  return list[0][0];
 }
 
 export function aiChooseShot({ ballAt, del, front, bat, aggression, fielders, hitsStumps, freeHit }) {
@@ -238,6 +345,16 @@ export function aiChooseShot({ ballAt, del, front, bat, aggression, fielders, hi
     loft: A * A * (slot ? 0.85 : 0.35) * (0.6 + 0.4 * skill) + (freeHit ? 0.5 : 0),
   };
   if (yorker) { w.loft *= 0.3; w.ground *= 0.6; }
+  // the occasional improvised shot from attacking batters
+  const death = A > 0.7;
+  const pSpecial = spin ? (front ? 0.03 + 0.06 * A : 0.006) : death ? (yorker ? 0.12 : front && h < 0.9 ? 0.04 : 0.02) * A : 0.008 * A;
+  if (!freeHit && chance(pSpecial * (0.6 + 0.6 * skill))) {
+    let sp;
+    if (spin) sp = weightedPick([['slogSweep', 4], ['reverse', 3], ['paddle', 2], ['insideOut', 3]]);
+    else sp = yorker ? weightedPick([['helicopter', 4], ['scoop', 2]]) : weightedPick([['scoop', 2], ['ramp', !front ? 3 : 1], ['helicopter', front ? 2 : 0.3], ['paddle', 1]]);
+    const R = SPECIALS[sp].range;
+    return { kind: 'special', special: sp, theta: rand(R[0], R[1]), loft: chance(0.3) };
+  }
   let r = Math.random() * (w.defend + w.push + w.ground + w.loft);
   let kind = 'loft';
   for (const k of ['defend', 'push', 'ground']) { if ((r -= w[k]) <= 0) { kind = k; break; } }

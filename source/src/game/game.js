@@ -4,9 +4,9 @@ import { TEAMS, teamByCode } from '../data/teams.js';
 import { Match } from '../engine/match.js';
 import { Play } from '../engine/play.js';
 import { simulate } from '../engine/sim.js';
-import { aiFieldPreset } from '../engine/field.js';
-import { DIFF, dirTheta, regionName, aiChooseShot } from '../engine/shot.js';
-import { BOWL_TYPES, PACE_VARIATIONS, spinVariations, PITCHES, S_STUMPS_Z } from '../engine/constants.js';
+import { aiFieldPreset, POS_LABEL } from '../engine/field.js';
+import { DIFF, dirTheta, regionName, aiChooseShot, specialFor, SPECIALS } from '../engine/shot.js';
+import { BOWL_TYPES, PACE_VARIATIONS, spinVariations, PITCHES, S_STUMPS_Z, inCircle } from '../engine/constants.js';
 import { lengthName } from '../engine/delivery.js';
 import { commentary, milestoneLine } from '../data/commentary.js';
 import { store } from '../core/store.js';
@@ -18,6 +18,16 @@ import { CHALLENGES, challengeStars, saveStars, newWorldCup, loadWC, saveWC, cle
 const V3 = THREE.Vector3;
 const STEP = 1 / 120;
 const isTouch = () => matchMedia('(pointer: coarse)').matches;
+const autoQ = () => (isTouch() ? ((navigator.hardwareConcurrency || 4) >= 6 ? 'med' : 'low') : 'high');
+function agoText(t) {
+  const d = (Date.now() - t) / 1000;
+  if (!t || d < 0) return '';
+  if (d < 90) return 'just now';
+  if (d < 3600) return `${Math.round(d / 60)} min ago`;
+  if (d < 86400) return `${Math.round(d / 3600)} h ago`;
+  if (d < 172800) return 'yesterday';
+  return `${Math.round(d / 86400)} days ago`;
+}
 
 export class Game {
   constructor({ world, ui, audio, settings }) {
@@ -25,7 +35,7 @@ export class Game {
     this.play = new Play();
     this.state = 'menu';
     this.timers = []; this.acc = 0; this.paused = false; this.flow = 0;
-    this.loftOn = false; this.fieldPreset = 'auto';
+    this.loftOn = false; this.specialOn = false; this.fieldPreset = 'auto'; this.radarT = 0;
     this.bowlSel = { variation: 'stock', target: { x: 0, z: -4 } };
     this.rec = []; this.recT = 0; this.curTs = 1; this.lastTickPerf = performance.now();
     this.hud = new Hud(ui, this);
@@ -35,6 +45,7 @@ export class Game {
     if (this.sel.b === this.sel.a) this.sel.b = (this.sel.a + 1) % TEAMS.length;
     this.ballsSeen = 0;
     document.addEventListener('visibilitychange', () => { if (document.hidden && this.state === 'match' && !this.paused) this.pause(); });
+    this.showFps(!!settings.fps);
   }
 
   // ------------------------------------------------------------ helpers
@@ -56,6 +67,15 @@ export class Game {
     return this.play.t + clamp(dtReal, -0.25, 0.25) * this.curTs;
   }
   saveSettings() { store.saveSettings(this.s); }
+  onFps(fps) {
+    if (!this.fpsEl) return;
+    const r = this.w.renderer;
+    this.fpsEl.textContent = `${Math.round(fps)} fps · ${r.info.render.calls} draws · ${(r.getPixelRatio()).toFixed(2)}x${r.shadowMap.enabled ? '' : ' · no shadows'}`;
+  }
+  showFps(on) {
+    if (on && !this.fpsEl) { this.fpsEl = document.createElement('div'); this.fpsEl.className = 'fps'; this.ui.root.appendChild(this.fpsEl); }
+    if (!on && this.fpsEl) { this.fpsEl.remove(); this.fpsEl = null; }
+  }
 
   // ------------------------------------------------------------ loop
   tick(dtReal) {
@@ -92,6 +112,8 @@ export class Game {
     const p = this.play;
     if (this.paused || this.ui.modalOpen) return;
     if (this.userBats()) {
+      if (this.debugCharge && p.phase === 'runup' && !p.charging && !this._dc) { this._dc = true; if (Math.random() < this.debugCharge) p.charge(); }
+      if (p.phase !== 'runup') this._dc = false;
       if (p.phase === 'delivery' && !p.shot) {
         if (this._ae === undefined) {
           const sd = this.debugSkill ?? 0.035;
@@ -130,15 +152,18 @@ export class Game {
           const showMarker = this.userBats() && this.s.marker && (DIFF[this.match.cfg.difficulty] || DIFF.pro).marker;
           if (showMarker && d.target.z > -9.6) { this.w.marker.position.set(d.target.x, 0.02, d.target.z); this.w.marker.visible = true; }
           if (this.userBowls()) this.hud.meter(null);
+          this.updateRadar(false);
           break;
         }
-        case 'pitch': this.au.bounce(0.5); break;
+        case 'pitch': this.au.bounce(0.5); if (this.userBats() || this.match.cfg.userTeam == null) this.w.flashPitch(e.x, e.z); break;
+        case 'charge': if (this.userBats() && this.s.haptics && navigator.vibrate) try { navigator.vibrate(12); } catch (er) { /* */ } break;
+        case 'bowlerRead': if (this.userBats()) this.ui.toast('The bowler saw you coming!', 1300); break;
         case 'bat':
           this.au.bat(e.power); this.w.marker.visible = false; this.w.setCam('follow');
           if (this.userBats() && this.s.haptics && navigator.vibrate) try { navigator.vibrate(18); } catch (er) { /* */ }
           break;
         case 'edge': this.au.edge(); this.w.marker.visible = false; this.w.setCam('follow'); break;
-        case 'timing': if (e.user) this.ui.timing(e.cls); break;
+        case 'timing': if (e.user) this.hud.timingBar(e.cls, e.e, e.w, (DIFF[this.match.cfg.difficulty] || DIFF.pro).slow); break;
         case 'pad': case 'body': this.au.pad(); this.w.marker.visible = false; break;
         case 'appeal': this.au.cheer(0.5, 1.2); break;
         case 'stumps': this.au.stumps(); this.w.breakStumps(e.end, e.how === 'runout' ? 0.7 : 1); break;
@@ -173,11 +198,28 @@ export class Game {
 
   frameHud() {
     const p = this.play;
-    if (this.userBowls()) {
+    const bats = this.userBats(), bowls = this.userBowls();
+    const pre = p.phase === 'ready' || p.phase === 'runup';
+    this.hud.focus(this.state === 'match' && ((bats && (p.phase === 'runup' || p.phase === 'delivery')) || (!bowls && p.phase === 'delivery')));
+    this.hud.inplay(p.phase === 'live' || p.phase === 'deadwait');
+    this.ui.hudEl.classList.toggle('bowling', bowls && (p.phase === 'ready'));
+    if (p.phase === 'live' && this.s.radar && p.t - this.radarT > 0.1) { this.radarT = p.t; this.updateRadar(true); }
+    if (bowls) {
       if (p.phase === 'runup' && p.meter) {
-        const v = p.meterPos();
-        this.hud.meter(v === null ? null : Math.max(0, v), p.meter.value !== null ? 'Released' : 'Tap in the green to release');
+        if (p.meter.value !== null) {
+          const q = p.meter.q;
+          this.hud.meter(p.meter.value, p.meter.value >= 0.95 ? 'No ball!' : q >= 0.97 ? 'Perfect!' : q >= 0.8 ? 'Good release' : 'Loose', true);
+        } else {
+          const v = p.meterPos();
+          this.hud.meter(v === null ? null : Math.max(0, v), 'Tap in the green to release');
+        }
       }
+    }
+    if (bats && this.chargeBtn) {
+      const can = !p.charging && (pre || (p.phase === 'delivery' && p.t - p.relT < 0.14 && !p.shot));
+      this.chargeBtn.disabled = !can;
+      this.chargeBtn.classList.toggle('on', !!p.charging && p.phase !== 'live');
+      this.chargeBtn.classList.toggle('hide', !(pre || p.phase === 'delivery'));
     }
     if (this.userBats() && this.runBtn) {
       const live = p.phase === 'live' && !p.outcome;
@@ -191,11 +233,70 @@ export class Game {
     }
   }
 
+  // field map oriented like the batting camera (screen-right = map-right)
+  updateRadar(withBall) {
+    const p = this.play;
+    if (!this.s.radar || !this.match || !p.fielders.length || this.state !== 'match') { this.hud.radar(null); return; }
+    const behind = this.s.camera === 'batter' && (this.userBats() || this.match.cfg.userTeam == null);
+    const R = behind ? { x: -1, z: 0 } : { x: 1, z: 0 }, F = behind ? { x: 0, z: -1 } : { x: 0, z: 1 };
+    const fielders = p.fielders.filter((f) => f.role !== 'BWL').map((f) => ({ x: f.x, z: f.z, deep: f.role === 'F' && !inCircle(f.x, f.z), wk: f.role === 'WK', label: f.role === 'WK' ? 'Keeper' : POS_LABEL[f.posKey] || '' }));
+    const S = p.striker;
+    const b = p.ball;
+    this.hud.radar({
+      fielders, bat: { x: S ? S.x : 0, z: S ? S.z : -9.35 }, R, F, offSign: p.offSign,
+      ball: withBall && b.mode !== 'held' ? { x: b.p.x, z: b.p.z } : withBall && b.holder ? { x: b.holder.x, z: b.holder.z } : null,
+      special: this.userBats() && this.specialOn && p.phase !== 'live', spin: !p.pace,
+    });
+  }
+
+  // ------------------------------------------------------------ save & resume
+  saveMatch() {
+    const m = this.match;
+    if (!m || m.cfg.nets || m.cfg.userTeam == null || m.result || m.cfg.mode === 'watch') return;
+    try { store.set('live', { v: 1, at: Date.now(), m: m.toSave() }); } catch (e) { /* storage full or blocked */ }
+  }
+  clearSave() { if (store.get('live', null)) store.set('live', null); }
+  savedMatch() {
+    const s = store.get('live', null);
+    if (!s || s.v !== 1 || !s.m) return null;
+    return s;
+  }
+  savedSummary(s) {
+    const c = s.m.cfg, inn = s.m.innings[s.m.innings.length - 1];
+    if (!inn) return `${c.teams[0]} v ${c.teams[1]}`;
+    return `${c.teams[inn.batIdx]} ${inn.runs}/${inn.wkts} (${fmtOvers(inn.balls)} ov) v ${c.teams[1 - inn.batIdx]}`;
+  }
+  resumeMatch() {
+    const s = this.savedMatch();
+    const m = s && Match.fromSave(s.m, teamByCode, (id) => CHALLENGES.find((c) => c.id === id));
+    if (!m) { this.clearSave(); this.ui.toast('Saved match could not be loaded'); return this.home(); }
+    this.flow++;
+    this.au.init();
+    this.match = m;
+    const cfg = m.cfg;
+    this.fast = false; this.fieldPreset = 'auto';
+    this.w.setTeams(cfg.teams);
+    this.w.setTime(cfg.time || 'day');
+    this.ui.clear(); this.ui.closeModal();
+    this.hud.show(true); this.hud.update(m);
+    this.state = 'pre'; this.play.phase = 'idle';
+    this.w.setCam('broadcast', { cut: true });
+    this.ui.toast('Match resumed', 1400);
+    const inn = m.inn;
+    if (m.inningsOver(inn)) {
+      if (m.innings.length >= 2 || inn.target != null || (cfg.challenge && cfg.challenge.single)) { m.finishMatch(); return this.endMatch(); }
+      return this.inningsBreak();
+    }
+    this.w.stadium.drawScreen({ title: `${inn.bat.code} ${inn.runs}/${inn.wkts}`, line1: inn.target ? `Target ${inn.target}` : `${cfg.overs} overs`, line2: inn.bowl.name });
+    this.beginOver();
+  }
+
   // ------------------------------------------------------------ menus
   leaveMatch() {
     this.flow++; this.state = 'menu'; this.match = null; this.paused = false; this.timers = [];
     this.play.phase = 'idle'; this.replay = null;
     this.hud.show(false); this.hud.replayTag(false); this.ui.hudEl.classList.remove('replaying'); this.w.hidePlayers = false; this.hud.review(null); this.hud.hawk(null); this.ui.closeModal();
+    this.hud.controls('', {}); this.hud.leftButtons(''); this.hud.hint(''); this.hud.radar(null); this.hud.setBig(false); this.hud.focus(false);
     this.w.setCam('menu'); this.w.clearHawk(); this.w.marker.visible = false; this.w.target.visible = false;
   }
   home() {
@@ -203,13 +304,16 @@ export class Game {
     const r = store.records();
     const wc = loadWC();
     const stars = Object.values(challengeStars()).reduce((a, b) => a + b, 0);
+    const sv = this.savedMatch();
+    const ago = sv ? agoText(sv.at) : '';
     this.ui.raw(`<div class="scr home" style="background:linear-gradient(100deg, rgba(3,9,24,.9), rgba(3,9,24,.55) 55%, rgba(3,9,24,.1))">
       <div><div class="logo">Maid<b>aan</b><small>3D cricket · phone &amp; PC</small></div>
       <div class="recs" style="margin-top:14px"><span>Played <b>${r.matches}</b></span><span>Won <b>${r.wins}</b></span><span>Best <b>${r.hs}</b></span><span>Sixes <b>${r.sixes}</b></span></div>
       ${isTouch() && innerHeight > innerWidth ? '<p class="recs" style="margin:10px 0 0">Tip: turn your phone sideways for the best view.</p>' : ''}
       ${document.fullscreenEnabled && !matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches ? '<button class="btn live" data-act="fs" style="margin-top:12px;min-height:40px;font-size:16px">⛶ Full screen</button>' : ''}</div>
       <div class="tiles">
-        <button class="tile big live" data-act="quick"><b>Play match</b><span>Pick two nations, toss, bat &amp; bowl</span></button>
+        ${sv ? `<button class="tile big resume live" data-act="resume"><b>Resume match</b><span>${esc(this.savedSummary(sv))}${ago ? ` · saved ${esc(ago)}` : ''}</span></button>` : ''}
+        <button class="tile ${sv ? '' : 'big'} live" data-act="quick" ${sv ? 'style="--c:#ffd23f"' : ''}><b>Play match</b><span>${sv ? 'Starts fresh; replaces the saved match' : 'Pick two nations, toss, bat &amp; bowl'}</span></button>
         <button class="tile live" data-act="wc" style="--c:#ffd23f"><b>World Cup</b><span>${wc && wc.stage !== 'done' ? 'Continue tournament' : '8 nations, groups to final'}</span></button>
         <button class="tile live" data-act="chal" style="--c:#ff4b55"><b>Challenges</b><span>${stars}/${CHALLENGES.length * 3} stars</span></button>
         <button class="tile live" data-act="nets" style="--c:#2fd47a"><b>Nets</b><span>Practise your timing</span></button>
@@ -218,7 +322,7 @@ export class Game {
         <button class="tile live" data-act="help" style="--c:#b388ff"><b>How to play</b><span>Controls &amp; tips</span></button>
       </div></div>`, {
       fs: () => { try { const el = document.documentElement; (document.fullscreenElement ? document.exitFullscreen() : el.requestFullscreen({ navigationUI: 'hide' })).catch(() => {}); } catch (e) { /* not allowed here */ } },
-      quick: () => this.teamSetup('quick'), wc: () => this.worldCupHub(), chal: () => this.challengesScreen(),
+      quick: () => this.teamSetup('quick'), wc: () => this.worldCupHub(), chal: () => this.challengesScreen(), resume: () => this.resumeMatch(),
       nets: () => this.teamSetup('nets'), watch: () => this.teamSetup('watch'), settings: () => this.settingsScreen(), help: () => this.helpScreen(),
     });
   }
@@ -267,7 +371,7 @@ export class Game {
     const render = () => {
       this.ui.show(`<div class="scr-h"><button class="back live" data-act="back" aria-label="Back">‹</button><h2>Settings</h2></div>
         <div class="scr-b"><div class="opts">
-          <div class="opt"><label>Graphics</label>${seg('quality', [['auto', 'Auto'], ['low', 'Low'], ['med', 'Medium'], ['high', 'High']], s.quality)}</div>
+          <div class="opt"><label>Graphics</label>${seg('quality', [['auto', 'Auto'], ['low', 'Low'], ['med', 'Med'], ['high', 'High']], s.quality)}</div>
           <div class="opt"><label>Batting camera</label>${seg('camera', [['broadcast', 'Broadcast'], ['batter', 'Behind bat']], s.camera)}</div>
           <div class="opt"><label>Sound</label>${seg('sound', [['true', 'On'], ['false', 'Off']], String(s.sound))}</div>
           <div class="opt"><label>Voice commentary</label>${seg('voice', [['true', 'On'], ['false', 'Off']], String(s.voice))}</div>
@@ -275,14 +379,17 @@ export class Game {
           <div class="opt"><label>Pitch marker (batting aid)</label>${seg('marker', [['true', 'Show'], ['false', 'Hide']], String(s.marker))}</div>
           <div class="opt"><label>Running</label>${seg('autoRun', [['false', 'Manual'], ['true', 'Auto']], String(s.autoRun))}</div>
           <div class="opt"><label>Arrow keys</label>${seg('keys', [['classic', '↑ = straight'], ['screen', '↑ = behind']], s.keys)}</div>
-        </div><p style="color:var(--muted);margin-top:14px">Graphics changes take full effect after reopening the game. Settings are saved on this device.</p></div>`, {
+          <div class="opt"><label>Field map</label>${seg('radar', [['true', 'Show'], ['false', 'Hide']], String(s.radar))}</div>
+          <div class="opt"><label>FPS counter</label>${seg('fps', [['false', 'Off'], ['true', 'On']], String(s.fps))}</div>
+        </div><p style="color:var(--muted);margin-top:14px">Auto graphics lowers the resolution by itself if the game starts to stutter. Settings and progress are saved on this device.</p></div>`, {
         back: () => (fromPause ? (this.ui.clear(), this.pause()) : this.home()),
         seg: (arg) => {
           const [k, v] = arg.split(':');
           s[k] = v === 'true' ? true : v === 'false' ? false : v;
           if (k === 'sound') this.au.setOn(s.sound);
           if (k === 'voice') this.au.voice = s.voice;
-          if (k === 'quality') this.w.applyQuality && this.w.applyQuality(s.quality);
+          if (k === 'quality') this.w.applyQuality(s.quality === 'auto' ? autoQ() : s.quality, s.quality === 'auto');
+          if (k === 'fps') this.showFps(s.fps);
           this.w.settings.camera = s.camera;
           this.saveSettings(); this.au.click(); render();
         },
@@ -307,7 +414,14 @@ export class Game {
           <li><span class="kbd">Space</span> drive · <span class="kbd">Shift</span> loft · <span class="kbd">Q</span> push · <span class="kbd">E</span> block</li>
           <li><span class="kbd">R</span> run · <span class="kbd">F</span> send back · <span class="kbd">L</span> toggle loft · <span class="kbd">Esc</span> pause</li>
           <li>The mouse works like touch: click and drag to swipe.</li></ul></section>
-        <section><h4>Timing</h4><ul><li>Play as the ball reaches the batter. You'll see <b>Perfect</b>, <b>Good</b>, <b>Early</b> or <b>Late</b> after each shot.</li>
+        <section><h4>Special shots &amp; charging</h4><ul>
+          <li>Tap <b>⚡</b>${touch ? '' : ' (or <span class="kbd">Z</span>)'} to switch special shots on. The field map shows coloured zones: swipe toward one to play it.</li>
+          <li><b>Helicopter</b> (straight to leg) loves yorkers. <b>Scoop</b> (over the keeper) and <b>ramp</b> (over the slips) use the bowler's pace.</li>
+          <li><b>Reverse sweep</b>, <b>paddle</b>, <b>slog sweep</b> and the <b>inside-out loft</b> are for spinners. Pick the wrong ball and you'll miss or skew it up.</li>
+          <li>Swipe <b>up</b> during the run-up${touch ? '' : ', press <span class="kbd">C</span>,'} or tap <b>Charge</b> to dance down the pitch. Good-length balls become half-volleys, but miss and the keeper can stump you. Bowlers may spot it and bowl wider or shorter.</li>
+          ${touch ? '' : '<li><span class="kbd">V</span> plays the special shot in the direction you are aiming.</li>'}</ul></section>
+        <section><h4>Timing</h4><ul><li>Play as the ball reaches the batter. After each shot the timing bar shows how early or late you were, in milliseconds.</li>
+          <li>The <b style="color:#ff1fb4">pink ring</b> shows where the ball will pitch (Easy and Pro). A white flash shows where it actually landed.</li>
           <li>Early shots go toward the leg side and late shots squarer on the off side. Badly mistimed shots find edges.</li>
           <li>Pick the right shot for the ball: drive full balls, cut and pull short ones, and leave wide ones alone.</li></ul></section>
         <section><h4>Running</h4><ul><li>Press <b>RUN</b> once the ball is hit. Press it again mid-run to come back for another. <b>BACK</b> cancels a run before halfway.</li>
@@ -315,7 +429,7 @@ export class Game {
         <section><h4>Bowling</h4><ul><li>Pick a delivery (keys <span class="kbd">1</span>–<span class="kbd">8</span>), then ${touch ? 'drag the cyan marker on the pitch' : 'move the marker with the mouse or arrow keys'} to choose line and length.</li>
           <li>Press <b>BOWL</b> (<span class="kbd">Space</span>), then tap again while the needle is in the <b>green</b> zone. Stop it in the red and it's a no-ball.</li>
           <li>Good length on off stump is your bread and butter. Use yorkers at the death and bouncers as a surprise.</li></ul></section>
-        <section><h4>Tips</h4><ul><li>Tap the score bar for the full scorecard.</li><li>LBW decisions can be reviewed with DRS when you have reviews left.</li><li>Tap the screen to skip pauses between balls.</li></ul></section>
+        <section><h4>Tips</h4><ul><li>The field map (top right) shows every fielder. Gold dots are on the boundary. Tap it between balls for a bigger view.</li><li>Tap the score bar for the full scorecard.</li><li>Your match is saved after every ball. Close the game whenever you like and resume from the home screen.</li><li>LBW decisions can be reviewed with DRS when you have reviews left.</li><li>Tap the screen to skip pauses between balls.</li></ul></section>
       </div></div>`, { back: () => this.home() }, 'solid');
   }
 
@@ -324,7 +438,7 @@ export class Game {
     const id = ++this.flow;
     this.au.init();
     this.match = new Match(cfg);
-    this.fast = false; this.fieldPreset = 'auto';
+    this.fast = false; this.fieldPreset = 'auto'; this.specialOn = false;
     this.w.setTeams(cfg.teams);
     this.w.setTime(cfg.time || 'day');
     this.w.stadium.drawScreen({ title: `${cfg.teams[0].code} v ${cfg.teams[1].code}`, line1: cfg.mode === 'wc' ? 'World Cup' : cfg.mode === 'challenge' ? 'Challenge' : `${cfg.overs}-over match`, line2: 'Maidaan' });
@@ -446,24 +560,30 @@ export class Game {
     this.hud.update(m);
     this.state = 'match';
     this.setupControls();
+    this.updateRadar(false);
     this.ballsSeen++;
+    this.saveMatch();
   }
 
   setupControls() {
     const p = this.play;
-    this.runBtn = null; this.backBtn = null;
-    this.hud.chips(null); this.hud.meter(null); this.w.target.visible = false;
+    this.runBtn = null; this.backBtn = null; this.chargeBtn = null;
+    this.hud.chips(null); this.hud.meter(null); this.w.target.visible = false; this.hud.leftButtons('');
     if (this.userBats()) {
-      this.hud.controls(`<button class="cbtn loft ${this.loftOn ? 'on' : ''}" data-act="loft">Loft<small>${this.loftOn ? 'on' : 'off'}</small></button>
-        <div style="display:flex;gap:10px"><button class="cbtn back2" data-act="back">Back</button><button class="cbtn run" data-act="run">Run</button></div>`, {
+      const sp = this.specialOn;
+      this.hud.controls(`<div class="crow"><button class="cbtn sm spec ${sp ? 'on' : ''}" data-act="spec" aria-label="Special shots">⚡<small>${sp ? 'special' : 'special'}</small></button><button class="cbtn sm loft ${this.loftOn ? 'on' : ''}" data-act="loft">Loft<small>${this.loftOn ? 'on' : 'off'}</small></button></div>
+        <div class="crow"><button class="cbtn back2" data-act="back">Back</button><button class="cbtn run" data-act="run">Run</button></div>`, {
         loft: () => { this.loftOn = !this.loftOn; this.au.click(); this.setupControls(); },
+        spec: () => this.toggleSpecial(),
         run: () => this.play.callRun(), back: () => this.play.sendBack(),
       });
       this.runBtn = this.hud.ctrlEl.querySelector('.run'); this.backBtn = this.hud.ctrlEl.querySelector('.back2');
-      const showHint = this.ballsSeen < 14 || !isTouch();
+      this.hud.leftButtons(`<button class="cbtn sm charge" data-act="charge" aria-label="Charge down the pitch">⇡ Charge</button>`, { charge: () => this.doCharge() });
+      this.chargeBtn = this.hud.lbtnEl.querySelector('.charge');
+      const showHint = this.ballsSeen < 8;
       this.hud.hint(!showHint ? '' : isTouch()
-        ? '<b>Swipe</b> where you want to hit: flick to drive, stroke to push, tap to block'
-        : '<span class="kbd">←↑→↓</span> aim · <span class="kbd">Space</span> drive · <span class="kbd">Shift</span> loft · <span class="kbd">Q</span> push · <span class="kbd">E</span> block · <span class="kbd">R</span> run');
+        ? (sp ? '<b>⚡ on:</b> swipe toward a coloured zone on the field map' : '<b>Swipe</b> where you want to hit · swipe <b>up</b> during the run-up to charge')
+        : '<span class="kbd">←↑→↓</span> aim · <span class="kbd">Space</span> drive · <span class="kbd">Shift</span> loft · <span class="kbd">V</span> special · <span class="kbd">C</span> charge · <span class="kbd">R</span> run');
     } else if (this.userBowls()) {
       const bw = this.match.inn.bowler;
       const bt = BOWL_TYPES[bw.bowlType] || BOWL_TYPES.RM;
@@ -489,6 +609,21 @@ export class Game {
     }
   }
 
+  toggleSpecial() {
+    this.specialOn = !this.specialOn; this.au.click();
+    this.setupControls(); this.updateRadar(false);
+    // show the zones large until the bowler runs in
+    if (this.s.radar) this.hud.setBig(this.specialOn && (this.play.phase === 'ready' || this.play.phase === 'deadwait'));
+    if (this.specialOn && !store.get('seenSpecial', false)) {
+      store.set('seenSpecial', true);
+      this.ui.toast('⚡ Special shots: swipe toward a zone on the field map', 2600);
+    }
+  }
+  doCharge() {
+    const p = this.play;
+    if (!this.userBats()) return;
+    if (p.charge()) { this.au.click(); }
+  }
   selectVariation(k) {
     this.bowlSel.variation = k; this.au.click();
     const p = this.play;
@@ -543,6 +678,7 @@ export class Game {
     const p = this.play;
     const theta = dir ? dirTheta(dir.x, dir.z, p.offSign) : 0;
     const shot = { kind, theta: kind === 'defend' ? clamp(theta, -40, 40) : theta };
+    if (kind === 'special') { shot.special = specialFor(theta, !p.pace); shot.loft = this.loftOn; }
     if (p.shot && this.provisional) { if (p.amendShot(shot)) { this.provisional = false; return; } }
     if (p.phase !== 'delivery' || p.shot) return;
     p.registerShot(shot, this.gameTimeAt(ts));
@@ -555,11 +691,17 @@ export class Game {
     if (this.state !== 'match' || this.paused || this.ui.modalOpen) return;
     const p = this.play;
     if (this.userBats()) {
+      const early = p.phase === 'ready' || p.phase === 'runup';
+      if (type === 'swipe' && (early || (p.phase === 'delivery' && !p.shot && p.t - p.relT < 0.1))) {
+        // swipe up before the ball arrives = dance down the pitch
+        if (-pt.dy > Math.abs(pt.dx) * 1.2) { this.doCharge(); return; }
+        if (early) return;
+      }
       if (type === 'down' && p.phase === 'delivery' && !p.shot) {
         if (p.registerShot({ kind: 'defend', theta: 0 }, this.gameTimeAt(pt.t0))) this.provisional = true;
       } else if (type === 'swipe') {
         const dir = this.swipeDir(pt.dx, pt.dy);
-        const kind = pt.speed > 380 ? (this.loftOn ? 'loft' : 'ground') : 'push';
+        const kind = this.specialOn ? 'special' : pt.speed > 380 ? (this.loftOn ? 'loft' : 'ground') : 'push';
         this.shoot(kind, dir, pt.t0);
       }
       return;
@@ -585,8 +727,10 @@ export class Game {
     const p = this.play;
     if (this.play.phase === 'deadwait' && this.waiting && (code === 'Space' || code === 'Enter')) { this.skipWait(); return; }
     if (this.userBats()) {
-      const kinds = { Space: 'ground', ShiftLeft: 'loft', ShiftRight: 'loft', KeyQ: 'push', KeyE: 'defend', KeyJ: 'defend', KeyK: 'ground', KeyX: 'loft' };
+      const kinds = { Space: 'ground', ShiftLeft: 'loft', ShiftRight: 'loft', KeyQ: 'push', KeyE: 'defend', KeyJ: 'defend', KeyK: 'ground', KeyX: 'loft', KeyV: 'special' };
       if (kinds[code]) { if (p.phase === 'delivery') this.shoot(kinds[code], this.keyDir(), e.timeStamp); return; }
+      if (code === 'KeyC') { this.doCharge(); return; }
+      if (code === 'KeyZ') { this.toggleSpecial(); return; }
       if (code === 'KeyR' || code === 'Enter') p.callRun();
       if (code === 'KeyF' || code === 'Backspace') p.sendBack();
       if (code === 'KeyL') { this.loftOn = !this.loftOn; this.setupControls(); }
@@ -621,6 +765,7 @@ export class Game {
     const runsBefore = inn.runs;
     const ev = m.apply(o);
     this.hud.update(m);
+    if (!ev.matchDone) this.saveMatch(); else this.clearSave();
     const fieldWon = o.wicket ? inn.bowlIdx === userSide : null;
     // banners & sound
     const nets = m.cfg.nets;
@@ -777,6 +922,7 @@ export class Game {
     const m = this.match;
     const i1 = m.innings[0];
     this.state = 'break';
+    this.saveMatch();
     if (m.cfg.challenge && m.cfg.challenge.role !== 'super') return this.endMatch();
     const userChase = m.cfg.userTeam != null && i1.bowlIdx === m.cfg.userTeam;
     this.ui.modal(`<h3>Innings break</h3><div class="cb">
@@ -799,6 +945,7 @@ export class Game {
     const won = userIdx != null && res.winner === userIdx;
     let starsN = 0;
     if (ch) starsN = ch.stars(this.challengeResult(m, ch));
+    this.clearSave();
     if (!m.booked) {
       m.booked = true;
       if (userIdx != null && !m.cfg.nets) { const r = store.records(); r.matches++; if (won) r.wins++; store.saveRecords(r); }
@@ -884,13 +1031,15 @@ export class Game {
     this.paused = true;
     const m = this.match;
     const canSim = !m.cfg.challenge && !m.cfg.nets;
-    this.ui.modal(`<h3>Paused</h3><div class="cb"><div class="list">
+    this.ui.modal(`<h3>Paused</h3><div class="cb"><div class="list two">
       <button class="li" data-act="resume"><b>Resume</b><span class="r">Esc</span></button>
       <button class="li" data-act="card"><b>Scorecard</b></button>
       <button class="li" data-act="cam"><b>Camera: ${this.s.camera === 'batter' ? 'Behind bat' : 'Broadcast'}</b><span class="r">switch</span></button>
       <button class="li" data-act="snd"><b>Sound: ${this.s.sound ? 'On' : 'Off'}</b><span class="r">switch</span></button>
       ${canSim ? '<button class="li" data-act="simOver"><b>Simulate to end of over</b></button><button class="li" data-act="simInn"><b>Simulate this innings</b></button>' : ''}
-      ${m.cfg.nets ? '<button class="li" data-act="quit"><b>End nets session</b></button>' : '<button class="li" data-act="quit"><b>Quit to menu</b><span class="r">progress is lost</span></button>'}
+      ${m.cfg.nets ? '<button class="li" data-act="quit"><b>End nets session</b></button>'
+    : m.cfg.userTeam == null ? '<button class="li" data-act="quit"><b>Quit to menu</b></button>'
+      : '<button class="li" data-act="quit"><b>Save &amp; exit</b><span class="r">resume any time</span></button><button class="li" data-act="abandon"><b>Abandon match</b><span class="r">deletes the save</span></button>'}
       </div></div>`, {
       resume: () => this.resume(),
       card: () => this.showScorecardFromPause(),
@@ -899,6 +1048,12 @@ export class Game {
       simOver: () => this.simNow(true),
       simInn: () => this.simNow(false),
       quit: () => { this.paused = false; if (m.cfg.mode === 'wc') this.worldCupHub(); else this.home(); },
+      abandon: () => {
+        this.ui.modal(`<h3>Abandon match?</h3><div class="cb"><p>The saved progress for this match will be deleted.${m.cfg.mode === 'wc' ? ' Your World Cup fixture stays unplayed.' : ''}</p></div><div class="cf"><button class="btn" data-act="no">Keep playing</button><button class="btn red" data-act="yes">Abandon</button></div>`, {
+          no: () => this.pause(),
+          yes: () => { this.clearSave(); this.paused = false; if (m.cfg.mode === 'wc') this.worldCupHub(); else this.home(); },
+        });
+      },
     });
   }
   showScorecardFromPause() {
@@ -917,6 +1072,7 @@ export class Game {
     // discard the ball in progress
     const ev = simulate(m, { untilOverEnd: untilOver });
     this.hud.update(m);
+    if (ev && ev.matchDone) this.clearSave(); else this.saveMatch();
     this.resolving = true;
     this.play.phase = 'idle';
     if (ev && ev.matchDone) return this.endMatch();
@@ -959,6 +1115,8 @@ export class Game {
     const table = (g) => `<div class="grp"><h4>Group ${g}</h4><table class="table-wc"><thead><tr><th>Team</th><th>P</th><th>W</th><th>L</th><th>Pts</th><th>NRR</th></tr></thead><tbody>${standings(wc, g).map((r, i) => `<tr class="${r.code === wc.user ? 'me' : ''}"><td>${i + 1}. ${esc(T(r.code).name)}</td><td>${r.p}</td><td>${r.w}</td><td>${r.l}</td><td>${r.pts}</td><td>${r.nrr >= 0 ? '+' : ''}${r.nrr.toFixed(2)}</td></tr>`).join('')}</tbody></table></div>`;
     const nf = nextUserFixture(wc);
     const alive = userAlive(wc);
+    const sv = this.savedMatch();
+    const resumable = sv && nf && sv.m.cfg.mode === 'wc' && sv.m.cfg.fixtureId === nf.id;
     const fxRow = (f) => `<div class="fx ${f.a === wc.user || f.b === wc.user ? 'me' : ''}"><div><b>${esc(T(f.a).name)} v ${esc(T(f.b).name)}</b><br><span style="color:var(--muted)">${f.stage === 'group' ? `Group ${f.g}` : f.stage === 'semi' ? 'Semi-final' : 'Final'}${f.res ? ` · ${esc(f.res.text)}` : ''}</span></div><div>${f.res ? `${f.res.sa}/${f.res.wa} · ${f.res.sb}/${f.res.wb}` : ''}</div></div>`;
     const ko = wc.fixtures.filter((f) => f.stage !== 'group');
     const recent = wc.fixtures.filter((f) => f.res && f.stage === 'group').slice(-6).reverse();
@@ -973,9 +1131,10 @@ export class Game {
         ${ko.length ? `<h4 style="margin:6px 0;letter-spacing:.2em;color:var(--muted)">KNOCKOUTS</h4>${ko.map(fxRow).join('')}` : ''}
         ${recent.length ? `<h4 style="margin:12px 0 6px;letter-spacing:.2em;color:var(--muted)">RESULTS</h4>${recent.map(fxRow).join('')}` : ''}
       </div>
-      <div class="scr-f"><button class="btn" data-act="reset">New tournament</button>${wc.stage !== 'done' ? (nf ? '<button class="btn pri" data-act="play">Play next match</button>' : '<button class="btn pri" data-act="simall">Simulate the rest</button>') : ''}</div>`, {
+      <div class="scr-f"><button class="btn" data-act="reset">New tournament</button>${wc.stage !== 'done' ? (nf ? (resumable ? '<button class="btn pri" data-act="resume">Resume match</button>' : '<button class="btn pri" data-act="play">Play next match</button>') : '<button class="btn pri" data-act="simall">Simulate the rest</button>') : ''}</div>`, {
       back: () => this.home(),
-      reset: () => { clearWC(); this.teamSetup('wc'); },
+      resume: () => this.resumeMatch(),
+      reset: () => { clearWC(); if (this.savedMatch() && this.savedMatch().m.cfg.mode === 'wc') this.clearSave(); this.teamSetup('wc'); },
       simall: () => { simPending(wc, true); for (let k = 0; k < 4; k++) { advance(wc); simPending(wc, true); } saveWC(wc); this.worldCupHub(); },
       play: () => {
         simPending(wc);

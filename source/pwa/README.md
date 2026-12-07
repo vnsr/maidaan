@@ -3,9 +3,12 @@
 A 3D cricket game that runs in the browser on phones, tablets and PCs. It works offline once installed.
 
 - **Bat:** swipe (touch or mouse) or use the arrow keys plus Space/Shift. Timing, shot selection, edges and running between the wickets all matter.
+- **Special shots:** helicopter, scoop, ramp, reverse sweep, paddle sweep, slog sweep and the inside-out loft. Dance down the pitch to spinners, at the risk of being stumped.
+- **Clean batting screen:** while the ball is coming, only the score, a field map and a high-contrast pitch marker stay on screen. A timing bar after each shot shows how early or late you were.
 - **Bowl:** pick a delivery (swing, cutters, slower ball, yorker, bouncer, or the spin variations), place the marker for line and length, then time the release meter.
 - **Modes:** Quick Match (2/5/10/20 overs), World Cup (8 teams, groups, semi-finals, final), 8 Challenges, Nets and Watch AI.
 - **Presentation:** TV-style broadcast camera, replays, DRS ball-tracking for LBWs, day, sunset or floodlit night matches, crowd waves, commentary.
+- **Saves itself:** matches are saved after every ball, so you can close the game and resume later. World Cup progress, challenge stars and records are kept too.
 
 All teams use country names with fictional players. No real players, licensed teams or logos are used.
 
@@ -34,6 +37,8 @@ Replace `index.html` with the new build, then change `VERSION` in `sw.js` (for e
 | Lofted shot | turn on **LOFT**, then flick | Shift |
 | Push for a single | slow, gentle stroke | Q |
 | Block | tap | E |
+| Special shots on/off | **⚡** button, then swipe toward a coloured zone on the field map | Z (toggle) or V (play one in the aimed direction) |
+| Charge down the pitch | swipe up during the run-up, or **Charge** | C |
 | Run / another run | **RUN** button | R |
 | Send back | **BACK** button | F |
 | Pick a delivery | tap a chip | 1–8 |
@@ -43,7 +48,7 @@ Replace `index.html` with the new build, then change `VERSION` in `sw.js` (for e
 
 ## Privacy
 
-Everything runs on the device. Match records, World Cup progress and challenge stars are saved in the browser's local storage. There's no tracking and no account. The only outside request is to Google Fonts for the typeface, which is optional.
+Everything runs on the device. The match in progress, match records, World Cup progress and challenge stars are saved in the browser's local storage. Clearing the site's data in the browser deletes them. When the game is added to the home screen, Safari keeps this data even if the game isn't opened for a while. There's no tracking and no account. The only outside request is to Google Fonts for the typeface, which is optional.
 
 ## Build from source (optional)
 

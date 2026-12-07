@@ -6,14 +6,20 @@ import { S_STUMPS_Z, N_STUMPS_Z, STUMP_H, BALL_R, BOWL_TYPES } from '../engine/c
 import { clamp, lerp, smooth, rand } from '../core/util.js';
 
 const V3 = THREE.Vector3;
-const UMP_LOOK = { shirt: '#e9eef5', trouser: '#2a2d33', skin: '#c68a5d', hatColor: '#f4f1e8', shoe: '#111' };
+const UMP_LOOK = { shirt: '#e9eef5', trouser: '#2a2d33', skin: '#c68a5d', hatColor: '#f4f1e8', shoe: '#111', trim: '#2a2d33' };
+export const isIOS = () => /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const PR_CAP = { high: 2, med: 1.5, low: 1 };
 
 export class World {
   constructor(container, settings) {
     this.settings = settings;
     const q = settings.quality;
-    const r = (this.renderer = new THREE.WebGLRenderer({ antialias: q !== 'low', powerPreference: 'high-performance' }));
-    r.setPixelRatio(Math.min(window.devicePixelRatio || 1, q === 'high' ? 2 : q === 'med' ? 1.5 : 1));
+    this.q = q; this.dyn = !!settings.dynamicRes; this.prScale = 1; this.lowN = 0; this.highN = 0; this.fps = 60;
+    this.dynHold = performance.now() + 6000; // ignore start-up hitches (shader compiles, uploads)
+    // WebKit runs WebGL faster with the default power preference on iPhone
+    const r = (this.renderer = new THREE.WebGLRenderer({ antialias: q !== 'low', powerPreference: isIOS() ? 'default' : 'high-performance' }));
+    this.basePR = Math.min(window.devicePixelRatio || 1, PR_CAP[q] || 1.5);
+    r.setPixelRatio(this.basePR);
     r.outputColorSpace = THREE.SRGBColorSpace;
     r.toneMapping = THREE.ACESFilmicToneMapping;
     r.shadowMap.enabled = q !== 'low';
@@ -45,17 +51,32 @@ export class World {
     const trailMat = new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.35, depthWrite: false });
     this.trail = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.008, 1, 8, 1, true).translate(0, -0.5, 0).rotateX(Math.PI / 2), trailMat);
     scene.add(this.trail);
-    // pitch marker + bowling target
-    this.marker = new THREE.Mesh(new THREE.RingGeometry(0.14, 0.22, 24).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: '#ffd23f', transparent: true, opacity: 0.85, depthWrite: false }));
+    // pitch marker: magenta ring with a dark outline, drawn on top of everything so it can't be lost
+    const onTop = (color, opacity = 1) => new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthTest: false, depthWrite: false, toneMapped: false });
+    this.marker = new THREE.Group();
+    const mo = new THREE.Mesh(new THREE.RingGeometry(0.11, 0.33, 40).rotateX(-Math.PI / 2), onTop('#000000', 0.55));
+    const mr = new THREE.Mesh(new THREE.RingGeometry(0.15, 0.28, 40).rotateX(-Math.PI / 2), onTop('#ff1fb4'));
+    const md = new THREE.Mesh(new THREE.CircleGeometry(0.055, 20).rotateX(-Math.PI / 2), onTop('#ff1fb4'));
+    for (const m of [mo, mr, md]) { m.renderOrder = 20; this.marker.add(m); }
     this.marker.position.y = 0.02; this.marker.visible = false; scene.add(this.marker);
     this.target = new THREE.Group();
-    const tRing = new THREE.Mesh(new THREE.RingGeometry(0.2, 0.3, 32).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: '#00e5ff', transparent: true, opacity: 0.9, depthWrite: false }));
-    const tDot = new THREE.Mesh(new THREE.CircleGeometry(0.07, 16).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: '#00e5ff', depthWrite: false }));
-    this.target.add(tRing, tDot); this.target.position.y = 0.025; this.target.visible = false; scene.add(this.target);
+    const tOut = new THREE.Mesh(new THREE.RingGeometry(0.16, 0.36, 40).rotateX(-Math.PI / 2), onTop('#000000', 0.5));
+    const tRing = new THREE.Mesh(new THREE.RingGeometry(0.2, 0.31, 40).rotateX(-Math.PI / 2), onTop('#00e5ff'));
+    const tDot = new THREE.Mesh(new THREE.CircleGeometry(0.07, 16).rotateX(-Math.PI / 2), onTop('#00e5ff'));
+    for (const m of [tOut, tRing, tDot]) { m.renderOrder = 20; this.target.add(m); }
+    this.target.position.y = 0.025; this.target.visible = false; scene.add(this.target);
+    // flash where the ball actually pitched
+    this.bounceFx = new THREE.Mesh(new THREE.RingGeometry(0.2, 0.3, 32).rotateX(-Math.PI / 2), onTop('#ffffff', 0.9));
+    this.bounceFx.renderOrder = 21; this.bounceFx.visible = false; this.bounceT = 9; scene.add(this.bounceFx);
+    // blob shadows for every player in one draw call
+    this.blobs = new THREE.InstancedMesh(new THREE.CircleGeometry(0.42, 16).rotateX(-Math.PI / 2), blobMaterial(), 40);
+    this.blobs.frustumCulled = false; this.blobs.renderOrder = 1; this.blobs.count = 0; scene.add(this.blobs);
+    this._m4 = new THREE.Matrix4();
+
     // hawkeye group
     this.hawk = new THREE.Group(); scene.add(this.hawk);
     this.models = new Map(); this.umpModels = [new Human(UMP_LOOK), new Human({ ...UMP_LOOK, skin: '#e0ac7e' })];
-    for (const u of this.umpModels) { u.setGear('ump'); scene.add(u.root); scene.add(u.shadow); }
+    for (const u of this.umpModels) { u.setGear('ump'); scene.add(u.root); }
     this.cam = { mode: 'menu', pos: new V3(0, 30, 90), look: new V3(0, 2, 0), fov: 40, t: 0, look2: new V3(), target: null };
     this.replay = { buf: [], playing: false };
     this.t = 0; this.excite = 0; this.wave = -10;
@@ -149,13 +170,29 @@ export class World {
     }
   }
 
-  applyQuality(q) {
-    if (q === 'auto') q = matchMedia('(pointer: coarse)').matches ? 'med' : 'high';
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, q === 'high' ? 2 : q === 'med' ? 1.5 : 1));
-    this.renderer.shadowMap.enabled = q !== 'low';
-    this.sun.castShadow = q !== 'low';
+  applyQuality(q, dyn) {
+    this.q = q; this.dyn = !!dyn; this.prScale = 1; this.lowN = this.highN = 0;
+    this.basePR = Math.min(window.devicePixelRatio || 1, PR_CAP[q] || 1.5);
+    this.renderer.setPixelRatio(this.basePR);
+    this.setShadows(q !== 'low');
     this.resize();
   }
+  setShadows(on) { this.renderer.shadowMap.enabled = on; this.sun.castShadow = on; }
+  // called once a second with the measured frame rate: trade resolution for smoothness when needed
+  onFps(fps) {
+    this.fps = fps;
+    if (!this.dyn || document.hidden || performance.now() < this.dynHold) return;
+    if (fps < 45) { this.lowN++; this.highN = 0; } else if (fps > 57) { this.highN++; this.lowN = 0; } else { this.lowN = 0; this.highN = 0; }
+    const minS = Math.max(0.55, 0.8 / this.basePR);
+    if (this.lowN >= 2) {
+      this.lowN = 0;
+      if (this.prScale > minS + 0.01) { this.prScale = Math.max(minS, this.prScale - 0.15); this.renderer.setPixelRatio(this.basePR * this.prScale); this.resize(); }
+      else if (this.renderer.shadowMap.enabled && fps < 38) this.setShadows(false);
+    } else if (this.highN >= 8 && this.prScale < 1) {
+      this.highN = 0; this.prScale = Math.min(1, this.prScale + 0.1); this.renderer.setPixelRatio(this.basePR * this.prScale); this.resize();
+    }
+  }
+  flashPitch(x, z) { this.bounceFx.position.set(x, 0.02, z); this.bounceT = 0; this.bounceFx.visible = true; }
   resize() {
     const el = this.renderer.domElement.parentElement;
     const w = el.clientWidth || window.innerWidth, h = el.clientHeight || window.innerHeight;
@@ -166,13 +203,14 @@ export class World {
   }
 
   setTeams(teams) {
-    for (const m of this.models.values()) { this.scene.remove(m.root); this.scene.remove(m.shadow); }
+    this.dynHold = performance.now() + 4000;
+    for (const m of this.models.values()) { this.scene.remove(m.root); m.mesh.geometry.dispose(); m.mesh.skeleton.dispose(); }
     this.models.clear();
     for (const t of teams) {
       for (const p of t.players) {
-        const h = new Human({ shirt: t.c1, trouser: t.trouser, skin: p.skin, helmet: t.helmet, cap: t.c1, batSticker: t.c2, hair: '#17110d' });
+        const h = new Human({ shirt: t.c1, trouser: t.trouser, skin: p.skin, helmet: t.helmet, cap: t.c1, batSticker: t.c2, trim: t.c2, hair: '#17110d' });
         h.root.visible = false; h.shadow.visible = false;
-        this.scene.add(h.root); this.scene.add(h.shadow);
+        this.scene.add(h.root);
         this.models.set(p.id, h);
       }
     }
@@ -202,7 +240,7 @@ export class World {
       const gear = a.role === 'WK' ? (pace ? 'keeper' : 'keeperUp') : a.role === 'BWL' ? 'bowler' : 'field';
       const left = a.role === 'BWL' && (BOWL_TYPES[a.player.bowlType] || {}).arm === 'L';
       put(a, h, gear === 'bowler' ? 'field' : gear, left);
-      if (a.role === 'BWL') h.cap.visible = false, h.hair.visible = true;
+      if (a.role === 'BWL') { h.setPart('cap', false); h.setPart('hair', true); }
     }
     for (const a of play.runners) {
       const h = this.models.get(a.player.id); if (!h) continue;
@@ -389,6 +427,13 @@ export class World {
     }
     if (play && play.phase !== 'idle' && !this.hidePlayers) { this.ball.visible = true; this.ballShadow.visible = true; }
     this.updStumps(dt);
+    this.updBlobs();
+    if (this.marker.visible) { const k = 1 + 0.12 * Math.sin(this.t * 9); this.marker.scale.set(k, 1, k); }
+    if (this.bounceFx.visible) {
+      this.bounceT += dt; const u = this.bounceT / 0.55;
+      if (u >= 1) this.bounceFx.visible = false;
+      else { const k = 1 + u * 1.6; this.bounceFx.scale.set(k, 1, k); this.bounceFx.material.opacity = 0.9 * (1 - u); }
+    }
     this.excite = Math.max(0, this.excite - dt * 0.35);
     if (this.wave > -9) { this.wave += dt * 0.9; if (this.wave > Math.PI * 2 * 2) this.wave = -10; }
     this.stadium.update(this.t, Math.min(1, this.excite), this.wave);
@@ -399,6 +444,23 @@ export class World {
     const off = this.tod === 'sunset' ? new V3(-70, 22, -60) : this.tod === 'night' ? new V3(25, 70, 35) : new V3(40, 90, 55);
     this.sun.position.set(fx + off.x, off.y, fz + off.z);
     this.renderer.render(this.scene, this.camera);
+  }
+  updBlobs() {
+    let n = 0;
+    const m = this._m4, B = this.blobs;
+    const add = (h) => {
+      if (!h.root.visible || !h.shadow.visible || n >= 40) return;
+      m.makeTranslation(h.shadow.position.x, 0.015, h.shadow.position.z); B.setMatrixAt(n++, m);
+    };
+    for (const h of this.models.values()) add(h);
+    for (const u of this.umpModels) add(u);
+    B.count = n; B.instanceMatrix.needsUpdate = true;
+  }
+  // camera axes on the ground (for the field map and swipe mapping)
+  groundAxes() {
+    const R = new V3().setFromMatrixColumn(this.camera.matrixWorld, 0); R.y = 0; R.normalize();
+    const F = new V3().setFromMatrixColumn(this.camera.matrixWorld, 2); F.y = 0; F.normalize();
+    return { R, F };
   }
   cheer(level) { this.excite = Math.max(this.excite, level); }
   startWave() { this.wave = 0; }

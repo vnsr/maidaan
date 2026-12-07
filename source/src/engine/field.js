@@ -104,10 +104,10 @@ export class Actor {
         this.vx = (dx / d) * this.spd; this.vz = (dz / d) * this.spd;
         this.x += (dx / d) * step; this.z += (dz / d) * step;
         moving = true;
-        if (this.spd > 0.6) this.face = turnToward(this.face, Math.atan2(dx, dz), 9 * dt);
+        if (this.spd > 0.6 && !this.keepFace) this.face = turnToward(this.face, Math.atan2(dx, dz), 9 * dt);
       }
     } else { this.spd = Math.max(0, this.spd - 14 * dt); this.vx = this.vz = 0; }
-    if (!moving || this.spd < 0.6) {
+    if ((!moving || this.spd < 0.6) && !this.keepFace) {
       if (this.faceTarget) {
         const a = Math.atan2(this.faceTarget.x - this.x, this.faceTarget.z - this.z);
         this.face = turnToward(this.face, a, 6 * dt);

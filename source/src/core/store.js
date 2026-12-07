@@ -10,6 +10,7 @@ load();
 export const DEFAULT_SETTINGS = {
   quality: 'auto', camera: 'broadcast', difficulty: 'pro', sound: true, voice: false, replays: true,
   marker: true, autoRun: false, keys: 'classic', speed: 1, haptics: true, time: 'night', overs: 5, pitch: 'balanced',
+  fps: false, radar: true,
 };
 export const store = {
   get(k, d) { return mem[k] !== undefined ? mem[k] : d; },

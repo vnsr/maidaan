@@ -46,6 +46,7 @@ export class Play {
       runDecisionAt: Infinity, path: null, boundaryBound: false, wagon: null, dropped: false,
       aiShot: null, aiInputT: Infinity, leaveAnimDone: false, stumpsDown: { S: false, N: false },
       padChecked: false, wideChecked: false, zcState: null, graceUntil: 0, padPending: null, stumpsPending: false, appeal: false, firstField: null, abortedRun: false, walkedIn: false, lbwPendingT: 0,
+      charging: false, chargeEarly: false, chargeMoved: false, bowlerRead: false, regainAfter: 0, regainDone: false,
     });
     const rel = releasePoint(bw.bowlType);
     this.rel = rel;
@@ -71,7 +72,7 @@ export class Play {
     B.place(this.bodyX * 1.7, this.markZ, Math.PI); B.setAnim('idle'); B.autoAnim = false;
     this.bowlerA = B; this.fielders.push(B);
     // batters
-    const S = new Actor(st, 'BAT'); S.place(sx, sz, this.offSign * Math.PI / 2); S.setAnim('stance');
+    const S = new Actor(st, 'BAT'); S.place(sx, sz, this.offSign * Math.PI / 2); S.setAnim('stance'); S.regain = null; S.keepFace = false;
     S.end = 'S'; S.max = 6.3 + clamp((st.run - 70) / 25, 0, 1) * 1.5; S.hand = st.bats;
     const nsX = this.bodyX < 0 ? 1.15 : -1.15;
     const N = new Actor(ns, 'NS'); N.place(nsX, 9.75, Math.PI); N.setAnim('idle'); N.end = 'N';
@@ -175,6 +176,7 @@ export class Play {
         f.moveTo(f.x + (dx / d) * w, f.z + (dz / d) * w, 1.7);
       }
     }
+    if (this.charging && !this.chargeMoved && this.runT >= this.runDur - 0.3) this.moveCharge();
     if (this.runT >= this.runDur) this.release();
   }
 
@@ -185,6 +187,14 @@ export class Play {
     if (ctx.userBowls) {
       if (this.meter.value === null) { q = 0.25; this.emit('meter', { m: null, q, late: true }); }
       else q = this.meter.q;
+    }
+    // a bowler who sees the batter coming drags it shorter or fires it wide
+    if (this.chargeEarly && !ctx.userBowls && chance(0.18 + 0.26 * clamp(ctx.bowler.bowl / 100, 0, 1))) {
+      const tgt = { ...plan.target };
+      if (!this.pace && chance(0.5)) { tgt.x += this.offSign * rand(0.32, 0.55); tgt.z += rand(0.4, 1.2); }
+      else tgt.z += this.pace ? rand(2.5, 4) : rand(1.6, 2.6);
+      plan.target = tgt; this.bowlerRead = true;
+      this.emit('bowlerRead');
     }
     const d = makeDelivery({
       bowler: ctx.bowler, variation: plan.variation, target: plan.target, quality: q,
@@ -198,12 +208,13 @@ export class Play {
     b.swing = d.swing; b.bounceCfg = d.bounceCfg;
     this.relT = this.t;
     const fullToss = d.target.z < -9.55;
-    const cz = contactZ(d.target.z, fullToss);
-    this.zc = cz.z; this.front = cz.front;
-    const atC = timeToZ(b, this.zc);
-    this.ballAtC = atC || { x: 0, y: 0.5, z: this.zc, vx: 0, vy: 0, vz: -30 };
-    this.tContact = this.relT + (atC ? atC.t : 0.5);
-    this.tIdeal = this.tContact - LEAD;
+    // attacking AI batters sometimes dance down to spin
+    if (!ctx.userBats && !this.charging) {
+      const A = ctx.aggression ?? 0.5;
+      if (chance(this.pace ? 0.012 * A : 0.04 + 0.11 * A)) { this.charging = true; this.moveCharge(); }
+    }
+    if (this.charging) { this.moveCharge(); this.setContact(-6.45, true); }
+    else { const cz = contactZ(d.target.z, fullToss); this.setContact(cz.z, cz.front); }
     const atS = timeToZ(b, S_STUMPS_Z);
     this.hitsStumps = !!(atS && Math.abs(atS.x) < STUMPS_HALF_W + BALL_R && atS.y < STUMP_H + BALL_R);
     const atBat = timeToZ(b, S_CREASE_Z);
@@ -226,7 +237,7 @@ export class Play {
     const atK = timeToZ(b, K.z + 0.4);
     if (atK) K.moveTo(clamp(atK.x, K.x - 1.6, K.x + 1.6), K.z, 4);
     // non-striker backs up
-    const N = this.nonStriker; N.moveTo(N.x, 8.55, 2.2); N.setAnim('walk');
+    const N = this.nonStriker; N.moveTo(N.x, 8.55, 2.2); N.setAnim('walk'); N.home2 = false;
     this.phase = 'delivery';
     this.trace.push({ x: b.p.x, y: b.p.y, z: b.p.z });
     this.emit('release', { kmh: d.kmh, variation: d.variation, target: d.target, noBall: this.noBall, tContact: this.tContact });
@@ -239,7 +250,7 @@ export class Play {
     this.shot = { ...shot, t: tInput ?? this.t };
     const S = this.striker;
     const expect = Math.max(this.shot.t, this.tContact);
-    S.setAnim('shot', { theta: shot.theta ?? 0, kind: shot.kind, front: this.front, offSign: this.offSign }, 1.2);
+    S.setAnim('shot', { theta: shot.theta ?? 0, kind: shot.kind, front: this.front, offSign: this.offSign, special: shot.special }, 1.2);
     S.animT = clamp(0.32 - (expect - this.shot.t), 0, 0.32);
     this.emit('swing', { shot: this.shot });
     if (this.ball.p.z <= this.zc) {
@@ -257,12 +268,52 @@ export class Play {
   // refine a provisional shot (e.g. a touch that turned into a swipe) before contact
   amendShot(shot) {
     if (!this.shot || this.contactDone || this.phase !== 'delivery') return false;
-    this.shot.kind = shot.kind; this.shot.theta = shot.theta;
+    this.shot.kind = shot.kind; this.shot.theta = shot.theta; this.shot.special = shot.special; this.shot.loft = shot.loft;
     const S = this.striker;
     const t = S.animT;
-    S.setAnim('shot', { theta: shot.theta ?? 0, kind: shot.kind, front: this.front, offSign: this.offSign }, 1.2);
+    S.setAnim('shot', { theta: shot.theta ?? 0, kind: shot.kind, front: this.front, offSign: this.offSign, special: shot.special }, 1.2);
     S.animT = t;
     return true;
+  }
+
+  // ---------------------------------------------------------------- charging down the pitch
+  // Allowed until just after release. Changes where bat meets ball; a miss can mean a stumping.
+  charge() {
+    if (this.charging || this.contactDone || this.shot) return false;
+    if (!['ready', 'runup', 'delivery'].includes(this.phase)) return false;
+    if (this.phase === 'delivery' && this.t - this.relT > 0.14) return false;
+    this.charging = true;
+    this.chargeEarly = this.phase !== 'delivery';
+    if (this.phase === 'delivery') { this.moveCharge(); this.setContact(-6.45, true); }
+    this.emit('charge', { early: this.chargeEarly });
+    return true;
+  }
+  moveCharge() {
+    if (this.chargeMoved) return;
+    this.chargeMoved = true;
+    const S = this.striker;
+    S.keepFace = true; S.brake = 9;
+    S.moveTo(S.x, -7.55, 5.4);
+    S.setAnim('charge', 0, 0.5);
+  }
+  // where (z) the bat meets the ball, and the ideal input time
+  setContact(zc, front) {
+    const b = this.ball;
+    this.zc = zc; this.front = front;
+    const atC = timeToZ(b, zc);
+    this.ballAtC = atC || { x: 0, y: 0.5, z: zc, vx: 0, vy: 0, vz: -30 };
+    this.tContact = this.t + (atC ? atC.t : 0.5);
+    this.tIdeal = this.tContact - LEAD;
+  }
+  // scramble back after charging: it takes a moment to stop and turn round
+  regain(S) {
+    if (!S || S.regain || this.running || this.regainDone || S.target) return;
+    S.regain = 'S'; S.keepFace = false; S.autoAnim = true; S.idleAnim = 'idle'; S.brake = 14;
+    S.stop(); S.regainAt = this.t + (this.batContact ? 0.12 : 0.24);
+  }
+  updRegain() {
+    const S = this.striker;
+    if (S && S.regain && S.regainAt && this.t >= S.regainAt) { S.regainAt = 0; S.spd = 0; S.moveTo(S.x, -9.1, S.max); }
   }
 
   updDelivery(dt) {
@@ -270,8 +321,11 @@ export class Play {
     if (this.aiShot && !this.shot && this.t >= this.aiInputT) this.registerShot(this.aiShot, this.aiInputT);
     if (!this.shot && !this.leaveAnimDone && this.t >= this.tContact - 0.22) {
       this.leaveAnimDone = true;
-      if (!this.ctx.userBats || true) this.striker.setAnim('leave', 0, 0.9);
+      this.striker.setAnim('leave', 0, 0.9);
     }
+    // beaten after charging: scramble back
+    if (this.charging && !this.batContact && b.p.z < this.zc - 0.3) this.regain(this.striker);
+    this.updRegain();
     const sub = 6, h = dt / sub;
     for (let i = 0; i < sub && this.phase === 'delivery'; i++) {
       const pz = b.p.z;
@@ -298,7 +352,7 @@ export class Play {
         if (!this.wideChecked && pz > -9.3 && z <= -9.3) {
           this.wideChecked = true;
           const od = b.p.x * this.offSign;
-          if (od > 0.92 || od < -0.62 || b.p.y > 1.95) { this.wide = true; this.emit('wide'); }
+          if ((od > 0.92 && !this.charging) || od < -0.62 || b.p.y > 1.95) { this.wide = true; this.emit('wide'); }
         }
         if (z < S_STUMPS_Z - 0.6) { this.toLive(false); return; }
       }
@@ -311,13 +365,15 @@ export class Play {
     const b = this.ball, ctx = this.ctx;
     const e = this.shot.t - this.tIdeal;
     const ballAt = { x: b.p.x, y: b.p.y, z: b.p.z, vx: b.v.x, vy: b.v.y, vz: b.v.z };
-    const res = resolveShot({ shot: this.shot, e, ballAt, del: this.del, bat: ctx.striker, front: this.front, win: this.win });
+    const res = resolveShot({ shot: this.shot, e, ballAt, del: this.del, bat: ctx.striker, front: this.front, win: this.win, charged: this.charging });
     this.res = res;
-    this.emit('timing', { cls: res.timing, e, user: ctx.userBats });
+    const kw = this.shot.kind === 'defend' ? 1.6 : this.shot.kind === 'push' ? 1.25 : 1;
+    this.emit('timing', { cls: res.timing, e, w: this.win * kw, user: ctx.userBats, special: this.shot.special });
     if (res.type === 'miss') { this.emit('miss', { beaten: res.beaten }); return; }
     b.mode = 'hit'; b.drag = DRAG_K; b.setVel(res.vel.x, res.vel.y, res.vel.z);
     b.bounces = 0; b.pitched = true;
     this.batContact = true; this.airborne = res.vel.y > -0.5 || b.p.y > 0.3; this.contactT = this.t;
+    if (this.charging) this.regainAfter = this.t + 0.25;
     this.contactKind = res.type === 'edge' ? 'edge' : 'bat';
     this.emit(res.type === 'edge' ? 'edge' : 'bat', { res, power: Math.hypot(res.vel.x, res.vel.y, res.vel.z) });
     this.toLive(true);
@@ -328,8 +384,9 @@ export class Play {
     if (this.padChecked) return false;
     const played = this.shot && this.shot.kind !== 'leave';
     const fwd = played && this.front;
-    const padX = -this.offSign * (fwd ? 0.1 : 0.3);
-    const padZ = fwd ? -8.35 : -9.2;
+    const S = this.striker;
+    const padX = S.x + this.offSign * (fwd ? 0.25 : 0.05);
+    const padZ = S.z + (fwd ? 1.0 : 0.15);
     if (!(pz > padZ && z <= padZ)) return false;
     this.padChecked = true;
     const dx = Math.abs(b.p.x - padX);
@@ -393,7 +450,8 @@ export class Play {
     const trueOut = !pitchedLeg && inLine && wickets !== 'missing';
     const clear = trueOut && wickets === 'hitting' && Math.abs(impact.x) < STUMPS_HALF_W;
     const near = atS && Math.abs(atS.x) < 0.22 && atS.y < 0.85;
-    const pOut = clear ? 0.78 : trueOut ? 0.32 : near && !pitchedLeg ? 0.05 : 0.01;
+    const far = impact.z - S_STUMPS_Z;
+    const pOut = (clear ? 0.78 : trueOut ? 0.32 : near && !pitchedLeg ? 0.05 : 0.01) * (far > 3 ? 0.25 : far > 2.4 ? 0.55 : 1);
     const appeal = trueOut || near;
     const onFieldOut = appeal && chance(pOut);
     return {
@@ -428,6 +486,12 @@ export class Play {
   updLive(dt) {
     this.liveT += dt;
     const b = this.ball;
+    const S = this.striker;
+    if (this.charging && (!this.batContact || (this.regainAfter && this.t >= this.regainAfter))) this.regain(S);
+    this.updRegain();
+    const N = this.nonStriker;
+    if (!this.running && !N.target && !N.home2 && this.liveT > 0.3 && N.z < N_CREASE_Z + 0.25) { N.home2 = true; N.moveTo(N.x, N_CREASE_Z + 0.6, 4.5); }
+    if (S.regain && S.z <= S_CREASE_Z - 0.2) { S.regain = null; this.regainDone = true; }
     if (this.lbwPendingT && this.t >= this.lbwPendingT) {
       this.lbwPendingT = 0;
       if (this.lbw.onFieldOut && !this.ctx.freeHit && !this.noBall) {
@@ -681,13 +745,14 @@ export class Play {
     return best;
   }
   inGround(r, end) {
-    const slide = r.target === end ? 0.55 : 0.15;
+    const slide = r.target === end || r.regain === end ? 0.55 : 0.15;
     return end === 'S' ? r.z <= S_CREASE_Z + slide : r.z >= N_CREASE_Z - slide;
   }
   timeToGround(r, end) {
     if (this.inGround(r, end)) return 0;
     const zc = end === 'S' ? S_CREASE_Z + 0.55 : N_CREASE_Z - 0.55;
     const d = Math.abs(r.z - zc);
+    if (r.regain === end) return Math.max(0, (r.regainAt || 0) - this.t) + travelTime(r, d);
     if (r.target !== end) return 99;
     return (r.startDelay > 0 ? r.startDelay : 0) + travelTime(r, d);
   }
@@ -754,12 +819,17 @@ export class Play {
   breakStumps(end, by) {
     if (this.stumpsDown[end]) return;
     const r = this.dangerRunner(end);
-    const out = r && !this.inGround(r, end);
+    let out = r && !this.inGround(r, end);
+    // keeper breaks the wicket with the batter out of his ground and not attempting a run: stumped
+    const stumped = out && end === 'S' && r === this.striker && !this.batContact && !r.target && by && by.role === 'WK';
+    if (stumped && (this.noBall || this.ctx.freeHit)) out = false;
     this.stumpsDown[end] = true;
-    this.emit('stumps', { end, how: 'runout', out: !!out });
+    this.emit('stumps', { end, how: stumped ? 'stumped' : 'runout', out: !!out });
     if (out) {
       r.out = true;
-      this.wicket = { kind: 'runout', batter: r.player, fielder: by ? by.player : null, end, dbg: { runs: this.runs, z: r.z, target: r.target, from: r.from, turned: this.turned, aborted: this.abortedRun, lastMargin: this.lastMargin, by: by && by.role } };
+      this.wicket = stumped
+        ? { kind: 'stumped', batter: r.player, fielder: by.player, keeper: true }
+        : { kind: 'runout', batter: r.player, fielder: by ? by.player : null, end };
       this.finish();
     } else this.emit('safe', { end });
   }
@@ -769,8 +839,9 @@ export class Play {
   callRun() {
     if (this.phase !== 'live' || this.outcome) return false;
     if (this.running) { this.queued = true; return true; }
-    this.running = true; this.turned = false;
+    this.running = true; this.turned = false; this.regainAfter = 0;
     for (const r of this.runners) {
+      r.regain = null; r.keepFace = false;
       r.from = r.end; r.target = r.end === 'S' ? 'N' : 'S'; r.made = false;
       r.startDelay = r.role === 'BAT' && this.contactT && this.t - this.contactT < 0.3 ? 0.3 - (this.t - this.contactT) : 0.06;
       r.autoAnim = true; r.idleAnim = 'idle';
@@ -881,7 +952,7 @@ export class Play {
     if (this.phase === 'deadwait') return;
     this.phase = 'deadwait'; this.deadT = 0;
     this.running = false;
-    for (const r of this.runners) { r.target = null; r.stop(); }
+    for (const r of this.runners) { r.target = null; r.stop(); r.regain = null; r.keepFace = false; }
     const o = this.buildOutcome();
     this.outcome = o;
     this.celebrate(o);
@@ -907,7 +978,8 @@ export class Play {
     const res = this.res;
     return {
       batRuns, byes, lb, wide, noBall: nb, legal: !wide && !nb, wicket, boundary: wicket && wicket.kind === 'caught' ? 0 : this.boundary,
-      runs, atS, atN, shot: res ? { name: res.name, timing: res.timing, theta: res.theta, kind: res.kind, type: res.type, edge: res.edge, skied: res.skied, region: regionName(res.theta ?? 0) } : null,
+      runs, atS, atN, shot: res ? { name: res.name, timing: res.timing, theta: res.theta, kind: res.kind, type: res.type, edge: res.edge, skied: res.skied, special: res.special || null, region: regionName(res.theta ?? 0) } : null,
+      charged: this.charging, bowlerRead: this.bowlerRead,
       contact: this.contactKind, kmh: this.del?.kmh, variation: this.del?.variation, length: this.del ? lengthName(this.del.target.z) : '',
       pitchPt: this.del?.target, lbw: this.lbw, wagon: this.wagon || this.firstField, dropped: this.dropped,
       beaten: res && res.type === 'miss', left: !this.shot, bowledVariation: this.plan?.variation,
