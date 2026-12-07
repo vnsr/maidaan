@@ -1,0 +1,14 @@
+import * as esbuild from 'esbuild';
+import fs from 'fs';
+const dev = process.argv.includes('--dev');
+const r = await esbuild.build({ entryPoints: ['src/main.js'], bundle: true, minify: !dev, format: 'iife', target: ['es2020', 'safari15', 'chrome90', 'firefox90'], write: false, legalComments: 'none', logLevel: 'warning' });
+const js = r.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
+const css = (await esbuild.transform(fs.readFileSync('src/ui/style.css', 'utf8'), { loader: 'css', minify: true })).code;
+const tpl = fs.readFileSync('tpl/index.html', 'utf8');
+const page = (head, tail) => tpl.replace('/*CSS*/', () => css).replace('/*JS*/', () => js).replace('<!--PWA_HEAD-->', () => head).replace('<!--PWA_TAIL-->', () => tail);
+fs.mkdirSync('dist/pwa', { recursive: true });
+fs.writeFileSync('dist/index.html', page('', ''));
+const head = '<link rel="manifest" href="manifest.webmanifest">\n<link rel="icon" href="icons/icon-192.png">\n<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">';
+const tail = "<script>if('serviceWorker' in navigator){addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}))}</script>";
+fs.writeFileSync('dist/pwa/index.html', page(head, tail));
+console.log('built', (fs.statSync('dist/index.html').size / 1024).toFixed(0), 'KB');

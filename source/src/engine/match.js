@@ -1,0 +1,259 @@
+// Match state: innings, scorecards, overs, bowler rotation, results.
+import { FORMAT, BOWL_TYPES } from './constants.js';
+import { clamp, randn } from '../core/util.js';
+
+export class Match {
+  // cfg: { teams:[A,B], overs, userTeam (0|1|null), difficulty, pitch, time, mode, nets, challenge }
+  constructor(cfg) {
+    this.cfg = cfg;
+    this.teams = cfg.teams;
+    this.fmt = FORMAT(cfg.overs);
+    this.innings = [];
+    this.result = null;
+    this.tossWinner = null; this.tossChoice = null;
+  }
+  get inn() { return this.innings[this.innings.length - 1]; }
+  get target() { return this.inn?.target ?? null; }
+
+  startInnings(batIdx, opts = {}) {
+    const bat = this.teams[batIdx], bowl = this.teams[1 - batIdx];
+    const prev = this.innings[0];
+    const inn = {
+      no: this.innings.length + 1, batIdx, bowlIdx: 1 - batIdx, bat, bowl,
+      runs: opts.runs ?? 0, wkts: opts.wkts ?? 0, balls: opts.balls ?? 0,
+      overs: opts.overs ?? this.cfg.overs,
+      extras: { wd: 0, nb: 0, b: 0, lb: 0 },
+      batters: bat.players.map((p, i) => ({ p, runs: 0, balls: 0, fours: 0, sixes: 0, out: null, in: false, order: null })),
+      bowlers: new Map(),
+      striker: 0, nonStriker: 1, nextIn: 2,
+      bowler: null, lastBowler: null,
+      overHist: [], thisOver: [], fow: [], part: { runs: 0, balls: 0 },
+      freeHit: false, reviews: this.cfg.overs >= 10 ? 2 : 1, wagon: [],
+      target: opts.target ?? (prev && this.innings.length === 1 ? prev.runs + 1 : null),
+      catches: new Map(), maidenRuns: 0,
+    };
+    // pre-dismissed batters for challenge scenarios
+    for (let k = 0; k < inn.wkts; k++) { const b = inn.batters[k + 2]; if (b) b.out = { kind: 'earlier' }; }
+    if (inn.wkts > 0) { inn.nextIn = 2 + inn.wkts; }
+    inn.batters[0].in = true; inn.batters[0].order = 1;
+    inn.batters[1].in = true; inn.batters[1].order = 2;
+    if (opts.striker != null) { inn.striker = opts.striker; inn.nonStriker = opts.nonStriker; }
+    this.innings.push(inn);
+    return inn;
+  }
+
+  phaseOf(inn = this.inn) {
+    const over = Math.floor(inn.balls / 6);
+    if (over < this.fmt.powerplay) return 'pp';
+    if (over >= inn.overs - Math.max(1, Math.round(inn.overs * 0.2))) return 'death';
+    return 'mid';
+  }
+  isPowerplay(inn = this.inn) { return Math.floor(inn.balls / 6) < this.fmt.powerplay; }
+  ballsLeft(inn = this.inn) { return inn.overs * 6 - inn.balls; }
+  needed(inn = this.inn) { return inn.target != null ? inn.target - inn.runs : null; }
+  crr(inn = this.inn) { return inn.balls ? (inn.runs * 6) / inn.balls : 0; }
+  rrr(inn = this.inn) { const bl = this.ballsLeft(inn); return inn.target != null && bl > 0 ? ((inn.target - inn.runs) * 6) / bl : 0; }
+
+  bowlerStats(inn, p) {
+    let s = inn.bowlers.get(p.id);
+    if (!s) { s = { p, balls: 0, runs: 0, wkts: 0, maidens: 0, wd: 0, nb: 0, dots: 0 }; inn.bowlers.set(p.id, s); }
+    return s;
+  }
+  oversBowled(inn, p) { const s = inn.bowlers.get(p.id); return s ? Math.floor(s.balls / 6) + (s.balls % 6 ? 1 : 0) : 0; }
+
+  eligibleBowlers(inn = this.inn) {
+    const max = this.fmt.maxBowlerOvers;
+    return inn.bowl.players.filter((p) => p.canBowl && p.role !== 'WK' && p !== inn.lastBowler && this.oversBowled(inn, p) < max);
+  }
+  aiPickBowler(inn = this.inn) {
+    let pool = this.eligibleBowlers(inn);
+    if (!pool.length) pool = inn.bowl.players.filter((p) => p !== inn.lastBowler && p.role !== 'WK');
+    const phase = this.phaseOf(inn);
+    const overNo = Math.floor(inn.balls / 6);
+    const oversLeft = inn.overs - overNo;
+    let best = null, bs = -1e9;
+    for (const p of pool) {
+      const bt = BOWL_TYPES[p.bowlType] || BOWL_TYPES.RM;
+      const s = inn.bowlers.get(p.id);
+      let score = p.bowl;
+      if (bt.pace && (phase === 'pp' || phase === 'death')) score += 9;
+      if (!bt.pace && phase === 'mid') score += 8;
+      if (s) score += Math.min(8, s.wkts * 4) - Math.max(0, (s.runs / Math.max(1, s.balls / 6)) - 9) * 2;
+      // keep overs of the best bowlers for the death
+      const used = this.oversBowled(inn, p);
+      const left = this.fmt.maxBowlerOvers - used;
+      if (phase !== 'death' && bt.pace && p.bowl >= 84 && left <= 1 && oversLeft > 3) score -= 12;
+      score += randn() * 4;
+      if (score > bs) { bs = score; best = p; }
+    }
+    return best;
+  }
+  setBowler(p) { this.inn.bowler = p; this.bowlerStats(this.inn, p); }
+  keeper(inn = this.inn) { return inn.bowl.players.find((p) => p.role === 'WK') || inn.bowl.players[4]; }
+  strikerP(inn = this.inn) { return inn.batters[inn.striker].p; }
+  nonStrikerP(inn = this.inn) { return inn.batters[inn.nonStriker].p; }
+
+  // Apply a delivery outcome. Returns a summary of events for UI.
+  apply(o) {
+    const inn = this.inn;
+    const ev = { milestones: [], overDone: false, inningsDone: false, matchDone: false, wicket: null, freeHitNext: false };
+    const strikerIdx = inn.striker;
+    const st = inn.batters[strikerIdx];
+    const bs = this.bowlerStats(inn, inn.bowler);
+    const runsBefore = st.runs;
+    let total = 0;
+    const prevNO = inn.batters[inn.nonStriker];
+    // extras + runs
+    if (o.wide) {
+      const w = 1 + (o.byes || 0) + (o.batRuns || 0);
+      inn.extras.wd += w; bs.runs += w; bs.wd++; total = w;
+    } else {
+      if (o.noBall) { inn.extras.nb += 1; bs.runs += 1; bs.nb++; total += 1; }
+      st.runs += o.batRuns; total += o.batRuns; bs.runs += o.batRuns;
+      if (o.boundary === 4 && o.batRuns === 4) st.fours++;
+      if (o.boundary === 6) st.sixes++;
+      inn.extras.b += o.byes || 0; inn.extras.lb += o.lb || 0; total += (o.byes || 0) + (o.lb || 0);
+      st.balls++;
+    }
+    inn.runs += total;
+    inn.part.runs += total;
+    if (o.legal) { inn.balls++; bs.balls++; inn.part.balls++; if (total === 0) bs.dots++; }
+    // ball code for over strip
+    let code;
+    if (o.wicket) code = 'W';
+    else if (o.wide) code = total > 1 ? `${total - 1}wd` : 'wd';
+    else if (o.noBall) code = o.batRuns ? `${o.batRuns}nb` : 'nb';
+    else if (o.byes) code = `${o.byes}b`;
+    else if (o.lb) code = `${o.lb}lb`;
+    else code = o.batRuns ? String(o.batRuns) : '•';
+    inn.thisOver.push({ code, runs: total, w: !!o.wicket, b: o.boundary });
+    if (o.wagon && o.batRuns > 0) inn.wagon.push({ x: o.wagon.x, z: o.wagon.z, runs: o.batRuns, p: st.p.id });
+    // free hit for next ball
+    const fh = o.noBall;
+    // positions: who is at which end now
+    const idxOf = (pl) => inn.batters.findIndex((b) => b.p === pl);
+    let sIdx = idxOf(o.atS), nIdx = idxOf(o.atN);
+    if (sIdx < 0 || nIdx < 0) { sIdx = strikerIdx; nIdx = inn.nonStriker; }
+    // wicket
+    if (o.wicket) {
+      const outIdx = idxOf(o.wicket.batter);
+      const ob = inn.batters[outIdx];
+      ob.out = { kind: o.wicket.kind, bowler: inn.bowler, fielder: o.wicket.fielder || null, keeper: o.wicket.keeper, cb: o.wicket.cb };
+      inn.wkts++;
+      if (o.wicket.kind !== 'runout') bs.wkts++;
+      if (o.wicket.fielder) inn.catches.set(o.wicket.fielder.id, (inn.catches.get(o.wicket.fielder.id) || 0) + 1);
+      inn.fow.push({ runs: inn.runs, wkts: inn.wkts, p: ob.p, balls: inn.balls });
+      inn.part = { runs: 0, balls: 0 };
+      ev.wicket = { ...o.wicket, batterStats: { runs: ob.runs, balls: ob.balls } };
+      if (this.cfg.nets) {
+        ob.out = null; inn.wkts--; inn.netsOuts = (inn.netsOuts || 0) + 1;
+      } else if (inn.wkts < 10 && inn.nextIn < 11) {
+        const ni = inn.nextIn++;
+        inn.batters[ni].in = true; inn.batters[ni].order = ni + 1;
+        if (o.wicket.kind === 'caught') {
+          // new batter on strike
+          const notOut = outIdx === sIdx ? nIdx : sIdx;
+          sIdx = ni; nIdx = notOut;
+        } else if (outIdx === sIdx) sIdx = ni; else nIdx = ni;
+      }
+    }
+    inn.striker = sIdx; inn.nonStriker = nIdx;
+    // milestones
+    const sAfter = inn.batters[strikerIdx];
+    for (const m of [50, 100, 150, 200]) if (runsBefore < m && sAfter.runs >= m) ev.milestones.push({ kind: 'bat', p: sAfter.p, runs: m });
+    if (o.wicket && o.wicket.kind !== 'runout') {
+      if (bs.wkts === 3 || bs.wkts === 5) ev.milestones.push({ kind: 'bowl', p: inn.bowler, wkts: bs.wkts });
+      const recent = inn.thisOver.slice(-3);
+      const prevOver = inn.overHist.length ? inn.overHist[inn.overHist.length - 1] : null;
+      if (isHatTrick(inn, inn.bowler)) ev.milestones.push({ kind: 'hattrick', p: inn.bowler });
+    }
+    // end of over
+    if (o.legal && inn.balls % 6 === 0 && inn.balls > 0) {
+      ev.overDone = true;
+      const runsInOver = inn.thisOver.reduce((a, b) => a + b.runs, 0);
+      if (runsInOver === 0 && inn.thisOver.filter((b) => b.code !== 'wd' && !b.code.endsWith('nb')).length >= 6) bs.maidens++;
+      inn.overHist.push({ bowler: inn.bowler, balls: inn.thisOver, runs: runsInOver });
+      inn.thisOver = [];
+      inn.lastBowler = inn.bowler; inn.bowler = null;
+      [inn.striker, inn.nonStriker] = [inn.nonStriker, inn.striker];
+    }
+    inn.freeHit = fh;
+    ev.freeHitNext = fh;
+    // innings over?
+    if (!this.cfg.nets) {
+      const allOut = inn.wkts >= 10;
+      if (allOut || inn.balls >= inn.overs * 6 || (inn.target != null && inn.runs >= inn.target)) {
+        ev.inningsDone = true;
+        if (this.innings.length >= 2 || inn.target != null || this.cfg.challenge?.single) { this.finishMatch(); ev.matchDone = true; }
+      }
+    }
+    ev.total = total;
+    return ev;
+  }
+
+  finishMatch() {
+    const [i1, i2] = this.innings;
+    let res;
+    if (this.cfg.challenge?.single || !i2) {
+      const inn = i2 || i1;
+      const ok = inn.target != null ? inn.runs >= inn.target : true;
+      res = { winner: ok ? inn.batIdx : inn.bowlIdx, text: '' };
+    } else if (i2.runs >= i2.target) {
+      const w = 10 - i2.wkts;
+      const bl = i2.overs * 6 - i2.balls;
+      res = { winner: i2.batIdx, by: 'wickets', margin: w, text: `${i2.bat.name} won by ${w} wicket${w === 1 ? '' : 's'}${bl ? ` (${bl} ball${bl === 1 ? '' : 's'} left)` : ''}` };
+    } else if (i2.runs === i2.target - 1) {
+      res = { winner: null, tie: true, text: 'Match tied' };
+    } else {
+      const m = i2.target - 1 - i2.runs;
+      res = { winner: i1.batIdx, by: 'runs', margin: m, text: `${i1.bat.name} won by ${m} run${m === 1 ? '' : 's'}` };
+    }
+    res.motm = this.playerOfMatch(res.winner);
+    this.result = res;
+    return res;
+  }
+
+  playerOfMatch(winner) {
+    let best = null, bs = -1e9;
+    for (const inn of this.innings) {
+      for (const b of inn.batters) {
+        if (!b.in) continue;
+        const sc = b.runs * 1.0 + (b.runs >= 50 ? 12 : 0) + (b.balls ? (b.runs / b.balls - 1.2) * 8 : 0) + (inn.batIdx === winner ? 8 : 0);
+        if (sc > bs) { bs = sc; best = { p: b.p, team: inn.bat, line: `${b.runs}${b.out ? '' : '*'} (${b.balls})` }; }
+      }
+      for (const s of inn.bowlers.values()) {
+        const sc = s.wkts * 22 + Math.max(0, s.balls * 1.35 - s.runs) * 0.6 + (inn.bowlIdx === winner ? 8 : 0);
+        if (sc > bs) { bs = sc; best = { p: s.p, team: inn.bowl, line: `${s.wkts}/${s.runs} (${Math.floor(s.balls / 6)}.${s.balls % 6})` }; }
+      }
+    }
+    return best;
+  }
+
+  // AI aggression for the batting side (0..1)
+  aggression(inn = this.inn) {
+    const bl = this.ballsLeft(inn);
+    const wl = 10 - inn.wkts;
+    const phase = this.phaseOf(inn);
+    let a = phase === 'pp' ? 0.55 : phase === 'death' ? 0.78 : 0.45;
+    if (this.cfg.overs >= 50) a -= 0.15;
+    if (this.cfg.overs <= 5) a += 0.15;
+    if (inn.target != null) {
+      const rrr = this.rrr(inn);
+      const par = this.cfg.overs >= 50 ? 6 : 8.5;
+      a += clamp((rrr - par) / 10, -0.3, 0.45);
+    }
+    if (wl <= 3) a -= 0.15;
+    if (wl <= 2 && bl > 12) a -= 0.15;
+    return clamp(a, 0.08, 0.98);
+  }
+}
+
+function isHatTrick(inn, bowler) {
+  // last three legal deliveries by this bowler all wickets (across overs)
+  const seq = [];
+  for (const ov of inn.overHist) if (ov.bowler === bowler) seq.push(...ov.balls);
+  if (inn.bowler === bowler) seq.push(...inn.thisOver);
+  const legal = seq.filter((b) => b.code !== 'wd' && !b.code.endsWith('nb'));
+  const last3 = legal.slice(-3);
+  return last3.length === 3 && last3.every((b) => b.w);
+}

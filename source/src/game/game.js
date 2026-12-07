@@ -1,0 +1,990 @@
+// Game orchestration: menus, match flow, controls, replays, DRS, modes.
+import * as THREE from 'three';
+import { TEAMS, teamByCode } from '../data/teams.js';
+import { Match } from '../engine/match.js';
+import { Play } from '../engine/play.js';
+import { simulate } from '../engine/sim.js';
+import { aiFieldPreset } from '../engine/field.js';
+import { DIFF, dirTheta, regionName, aiChooseShot } from '../engine/shot.js';
+import { BOWL_TYPES, PACE_VARIATIONS, spinVariations, PITCHES, S_STUMPS_Z } from '../engine/constants.js';
+import { lengthName } from '../engine/delivery.js';
+import { commentary, milestoneLine } from '../data/commentary.js';
+import { store } from '../core/store.js';
+import { esc, fmtOvers, surname, shortName, clamp, chance, pick } from '../core/util.js';
+import { Hud, badge, seg, teamCard, scorecardHTML, wagonSVG, dismissal } from '../ui/ui.js';
+import { Input } from './input.js';
+import { CHALLENGES, challengeStars, saveStars, newWorldCup, loadWC, saveWC, clearWC, standings, fixtureResult, nextUserFixture, simPending, advance, userAlive } from './modes.js';
+
+const V3 = THREE.Vector3;
+const STEP = 1 / 120;
+const isTouch = () => matchMedia('(pointer: coarse)').matches;
+
+export class Game {
+  constructor({ world, ui, audio, settings }) {
+    this.w = world; this.ui = ui; this.au = audio; this.s = settings;
+    this.play = new Play();
+    this.state = 'menu';
+    this.timers = []; this.acc = 0; this.paused = false; this.flow = 0;
+    this.loftOn = false; this.fieldPreset = 'auto';
+    this.bowlSel = { variation: 'stock', target: { x: 0, z: -4 } };
+    this.rec = []; this.recT = 0; this.curTs = 1; this.lastTickPerf = performance.now();
+    this.hud = new Hud(ui, this);
+    this.input = new Input(this, world.renderer.domElement);
+    this.ray = new THREE.Raycaster(); this.plane = new THREE.Plane(new V3(0, 1, 0), 0);
+    this.sel = { a: store.get('team', 0), b: 1, overs: settings.overs, diff: settings.difficulty, time: settings.time, pitch: settings.pitch };
+    if (this.sel.b === this.sel.a) this.sel.b = (this.sel.a + 1) % TEAMS.length;
+    this.ballsSeen = 0;
+    document.addEventListener('visibilitychange', () => { if (document.hidden && this.state === 'match' && !this.paused) this.pause(); });
+  }
+
+  // ------------------------------------------------------------ helpers
+  get m() { return this.match; }
+  userBats() { const m = this.match; return !!(m && m.inn && m.cfg.userTeam != null && m.inn.batIdx === m.cfg.userTeam); }
+  userBowls() { const m = this.match; return !!(m && m.inn && m.cfg.userTeam != null && m.inn.bowlIdx === m.cfg.userTeam); }
+  wait(sec, skippable = true) { return new Promise((res) => this.timers.push({ t: sec, res, skippable })); }
+  get waiting() { return this.timers.some((t) => t.skippable); }
+  skipWait() { for (const t of this.timers) if (t.skippable) t.t = 0; }
+  runTimers(dt) {
+    if (!this.timers.length) return;
+    for (const t of this.timers) t.t -= dt;
+    const done = this.timers.filter((t) => t.t <= 0);
+    this.timers = this.timers.filter((t) => t.t > 0);
+    done.forEach((t) => t.res());
+  }
+  gameTimeAt(ts) {
+    const dtReal = (ts - this.lastTickPerf) / 1000;
+    return this.play.t + clamp(dtReal, -0.25, 0.25) * this.curTs;
+  }
+  saveSettings() { store.saveSettings(this.s); }
+
+  // ------------------------------------------------------------ loop
+  tick(dtReal) {
+    dtReal = Math.min(dtReal, 0.05) * (this.debugSpeed || 1);
+    let snap = null;
+    if (!this.paused) this.runTimers(dtReal);
+    if (this.state === 'replay' && !this.paused) snap = this.stepReplay(dtReal);
+    let animDt = dtReal;
+    if ((this.state === 'match' || this.state === 'hawk') && !this.paused) {
+      const ts = this.timeScale();
+      this.curTs = ts;
+      this.acc += dtReal * ts;
+      let n = 0;
+      while (this.acc >= STEP && n < 60) { this.play.update(STEP); this.acc -= STEP; n++; this.drain(); if (this.debugAuto) this.autoPlay(); }
+      this.lastTickPerf = performance.now();
+      animDt = dtReal * ts;
+      this.record();
+      this.frameHud();
+      if (this.play.phase === 'deadwait' && !this.resolving && this.state === 'match') this.onDead();
+    } else if (this.paused) animDt = 0;
+    if (this.state === 'replay') animDt = dtReal * (this.replay ? this.replay.speed : 1);
+    this.w.frame(animDt, this.state === 'menu' ? null : this.play, { replaySnap: snap });
+  }
+  timeScale() {
+    const p = this.play;
+    let ts = 1;
+    if (this.userBats() && (p.phase === 'delivery')) ts *= (DIFF[this.match.cfg.difficulty] || DIFF.pro).slow;
+    if (this.match && this.match.cfg.userTeam == null && this.fast) ts *= 3;
+    return ts;
+  }
+
+  // test/demo helper: plays the user's side automatically
+  autoPlay() {
+    const p = this.play;
+    if (this.paused || this.ui.modalOpen) return;
+    if (this.userBats()) {
+      if (p.phase === 'delivery' && !p.shot) {
+        if (this._ae === undefined) {
+          const sd = this.debugSkill ?? 0.035;
+          let r = 0; for (let k = 0; k < 6; k++) r += Math.random(); this._ae = (r - 3) * sd * 1.41;
+          const fpos = p.fielders.filter((f) => f.role === 'F').map((f) => ({ x: f.x, z: f.z }));
+          this._as = aiChooseShot({ ballAt: p.ballAtC, del: p.del, front: p.front, bat: p.ctx.striker, aggression: this.debugAggr ?? 0.55, fielders: fpos, hitsStumps: p.hitsStumps, freeHit: p.ctx.freeHit }) || null;
+        }
+        if (p.t >= p.tIdeal + this._ae) {
+          if (this._as) p.registerShot(this._as, p.t);
+          this._ae = undefined;
+        }
+      }
+      if (p.phase === 'live' && !p.running && !p.outcome && p.runMargin() > 0.4 && p.t - (this._lastRun || 0) > 0.3) { this._lastRun = p.t; p.callRun(); }
+    } else if (this.userBowls()) {
+      if (p.phase === 'ready' && p.t > 0.4) {
+        const v = this.vars ? this.vars[Math.floor(Math.random() * this.vars.length)].key : 'stock';
+        this.selectVariation(v);
+        this.bowlPress();
+      } else if (p.phase === 'runup' && p.meter && p.meter.value === null) {
+        const m = p.meterPos();
+        if (this._mt === undefined) this._mt = 0.6 + Math.random() * 0.25;
+        if (m >= this._mt) { this.meterPress(); this._mt = undefined; }
+      }
+    }
+  }
+
+  drain() {
+    const p = this.play;
+    for (const e of p.events) {
+      switch (e.type) {
+        case 'release': {
+          const d = p.del;
+          const lbl = d.pace ? (PACE_VARIATIONS.find((v) => v.key === d.variation) || {}).label : (spinVariations(p.ctx.bowler.bowlType).find((v) => v.key === d.variation) || {}).label;
+          this.hud.speed(d.kmh, lbl || 'Delivery');
+          this.w.target.visible = false;
+          const showMarker = this.userBats() && this.s.marker && (DIFF[this.match.cfg.difficulty] || DIFF.pro).marker;
+          if (showMarker && d.target.z > -9.6) { this.w.marker.position.set(d.target.x, 0.02, d.target.z); this.w.marker.visible = true; }
+          if (this.userBowls()) this.hud.meter(null);
+          break;
+        }
+        case 'pitch': this.au.bounce(0.5); break;
+        case 'bat':
+          this.au.bat(e.power); this.w.marker.visible = false; this.w.setCam('follow');
+          if (this.userBats() && this.s.haptics && navigator.vibrate) try { navigator.vibrate(18); } catch (er) { /* */ }
+          break;
+        case 'edge': this.au.edge(); this.w.marker.visible = false; this.w.setCam('follow'); break;
+        case 'timing': if (e.user) this.ui.timing(e.cls); break;
+        case 'pad': case 'body': this.au.pad(); this.w.marker.visible = false; break;
+        case 'appeal': this.au.cheer(0.5, 1.2); break;
+        case 'stumps': this.au.stumps(); this.w.breakStumps(e.end, e.how === 'runout' ? 0.7 : 1); break;
+        case 'catch': this.au.catchSlap(); break;
+        case 'field': if (e.dive) this.au.catchSlap(); break;
+        case 'drop': this.au.groan(); this.ui.toast('Dropped!'); break;
+        case 'four': this.w.cheer(0.8); this.w.stadium.flashBoards('four'); this.au.cheer(0.8); break;
+        case 'six': this.w.cheer(1.2); this.w.stadium.flashBoards('six'); this.au.cheer(1.3, 3.4); if (chance(0.35)) this.w.startWave(); break;
+        case 'noball': this.ui.toast('No ball! Free hit next'); break;
+        case 'meter': {
+          if (e.late) this.ui.toast('Late release — wayward!');
+          else if (e.noBall) this.ui.toast('Overstepped — NO BALL');
+          else this.ui.toast(e.q >= 0.97 ? 'Perfect release' : e.q >= 0.8 ? 'Good release' : 'Loose release', 900);
+          break;
+        }
+        case 'bounce': if (p.ball.mode !== 'held') this.au.bounce(0.3); break;
+        default: break;
+      }
+    }
+    p.events.length = 0;
+  }
+
+  record() {
+    const p = this.play;
+    if (!['runup', 'delivery', 'live', 'deadwait'].includes(p.phase)) return;
+    if (p.phase === 'runup' && p.runT < p.runDur - 0.7) return;
+    if (p.phase === 'deadwait' && p.deadT > 2.2) return;
+    if (p.t - this.recT < 1 / 40) return;
+    this.recT = p.t;
+    if (this.rec.length < 700) this.rec.push(this.w.snapshot(p));
+  }
+
+  frameHud() {
+    const p = this.play;
+    if (this.userBowls()) {
+      if (p.phase === 'runup' && p.meter) {
+        const v = p.meterPos();
+        this.hud.meter(v === null ? null : Math.max(0, v), p.meter.value !== null ? 'Released' : 'Tap in the green to release');
+      }
+    }
+    if (this.userBats() && this.runBtn) {
+      const live = p.phase === 'live' && !p.outcome;
+      this.runBtn.disabled = !live;
+      if (live) {
+        const m = p.runMargin();
+        this.runBtn.classList.toggle('risky', m < 0);
+        this.runBtn.classList.toggle('amber', m >= 0 && m < 0.6);
+      } else { this.runBtn.classList.remove('risky', 'amber'); }
+      if (this.backBtn) this.backBtn.disabled = !(live && p.running && !p.turned);
+    }
+  }
+
+  // ------------------------------------------------------------ menus
+  leaveMatch() {
+    this.flow++; this.state = 'menu'; this.match = null; this.paused = false; this.timers = [];
+    this.play.phase = 'idle'; this.replay = null;
+    this.hud.show(false); this.hud.replayTag(false); this.ui.hudEl.classList.remove('replaying'); this.w.hidePlayers = false; this.hud.review(null); this.hud.hawk(null); this.ui.closeModal();
+    this.w.setCam('menu'); this.w.clearHawk(); this.w.marker.visible = false; this.w.target.visible = false;
+  }
+  home() {
+    this.leaveMatch();
+    const r = store.records();
+    const wc = loadWC();
+    const stars = Object.values(challengeStars()).reduce((a, b) => a + b, 0);
+    this.ui.raw(`<div class="scr home" style="background:linear-gradient(100deg, rgba(3,9,24,.9), rgba(3,9,24,.55) 55%, rgba(3,9,24,.1))">
+      <div><div class="logo">Maid<b>aan</b><small>3D cricket · phone &amp; PC</small></div>
+      <div class="recs" style="margin-top:14px"><span>Played <b>${r.matches}</b></span><span>Won <b>${r.wins}</b></span><span>Best <b>${r.hs}</b></span><span>Sixes <b>${r.sixes}</b></span></div>
+      ${isTouch() && innerHeight > innerWidth ? '<p class="recs" style="margin:10px 0 0">Tip: turn your phone sideways for the best view.</p>' : ''}
+      ${document.fullscreenEnabled && !matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches ? '<button class="btn live" data-act="fs" style="margin-top:12px;min-height:40px;font-size:16px">⛶ Full screen</button>' : ''}</div>
+      <div class="tiles">
+        <button class="tile big live" data-act="quick"><b>Play match</b><span>Pick two nations, toss, bat &amp; bowl</span></button>
+        <button class="tile live" data-act="wc" style="--c:#ffd23f"><b>World Cup</b><span>${wc && wc.stage !== 'done' ? 'Continue tournament' : '8 nations, groups to final'}</span></button>
+        <button class="tile live" data-act="chal" style="--c:#ff4b55"><b>Challenges</b><span>${stars}/${CHALLENGES.length * 3} stars</span></button>
+        <button class="tile live" data-act="nets" style="--c:#2fd47a"><b>Nets</b><span>Practise your timing</span></button>
+        <button class="tile live" data-act="watch" style="--c:#2bd2ff"><b>Watch AI</b><span>Spectate a full match</span></button>
+        <button class="tile live" data-act="settings" style="--c:#a8b6d8"><b>Settings</b><span>Graphics, camera, sound</span></button>
+        <button class="tile live" data-act="help" style="--c:#b388ff"><b>How to play</b><span>Controls &amp; tips</span></button>
+      </div></div>`, {
+      fs: () => { try { const el = document.documentElement; (document.fullscreenElement ? document.exitFullscreen() : el.requestFullscreen({ navigationUI: 'hide' })).catch(() => {}); } catch (e) { /* not allowed here */ } },
+      quick: () => this.teamSetup('quick'), wc: () => this.worldCupHub(), chal: () => this.challengesScreen(),
+      nets: () => this.teamSetup('nets'), watch: () => this.teamSetup('watch'), settings: () => this.settingsScreen(), help: () => this.helpScreen(),
+    });
+  }
+
+  teamSetup(kind) {
+    if (this.match) this.leaveMatch();
+    const S = this.sel;
+    const render = () => {
+      const A = TEAMS[S.a], B = TEAMS[S.b];
+      const title = kind === 'nets' ? 'Nets session' : kind === 'watch' ? 'Watch AI vs AI' : kind === 'wc' ? 'World Cup — pick your nation' : 'Play match';
+      const one = kind === 'wc' || kind === 'nets';
+      const optHtml = `<div class="opts">
+        ${kind !== 'nets' ? `<div class="opt"><label>Overs</label>${seg('overs', [[2, '2'], [5, '5'], [10, '10'], [20, '20']], S.overs)}</div>` : ''}
+        ${kind !== 'watch' ? `<div class="opt"><label>Difficulty</label>${seg('diff', [['easy', 'Easy'], ['pro', 'Pro'], ['legend', 'Legend']], S.diff)}</div>` : ''}
+        ${kind === 'nets' ? `<div class="opt"><label>Bowling</label>${seg('nb', [['pace', 'Pace'], ['spin', 'Spin'], ['mix', 'Mixed']], S.nb || 'pace')}</div>` : ''}
+        <div class="opt"><label>Time</label>${seg('time', [['day', 'Day'], ['sunset', 'Sunset'], ['night', 'Night']], S.time)}</div>
+        ${kind !== 'wc' ? `<div class="opt"><label>Pitch</label>${seg('pitch', Object.entries(PITCHES).map(([k, v]) => [k, v.label]), S.pitch)}</div>` : ''}
+      </div>`;
+      this.ui.show(`<div class="scr-h"><button class="back live" data-act="back" aria-label="Back">‹</button><h2>${esc(title)}</h2></div>
+        <div class="scr-b"><div class="vs" style="${one ? 'grid-template-columns:minmax(0,1fr)' : ''}">${teamCard(A, kind === 'watch' ? 'Team 1' : 'Your team', 'a')}${one ? '' : `<i>vs</i>${teamCard(B, kind === 'watch' ? 'Team 2' : 'Opponent', 'b')}`}</div>${optHtml}</div>
+        <div class="scr-f"><button class="btn pri live" data-act="go">${kind === 'wc' ? 'Start tournament' : kind === 'nets' ? 'Start nets' : 'Play'}</button></div>`, {
+        back: () => (kind === 'wc' ? this.worldCupHub() : this.home()),
+        team: (arg) => {
+          const [side, d] = arg.split(':');
+          const k = side === 'a' ? 'a' : 'b', other = k === 'a' ? 'b' : 'a';
+          let v = (S[k] + +d + TEAMS.length) % TEAMS.length;
+          if (!one && v === S[other]) v = (v + +d + TEAMS.length) % TEAMS.length;
+          S[k] = v; this.au.click(); render();
+        },
+        seg: (arg) => { const [k, v] = arg.split(':'); S[k] = isNaN(+v) ? v : +v; this.au.click(); render(); },
+        go: () => {
+          this.au.init();
+          store.set('team', S.a);
+          this.s.overs = S.overs; this.s.difficulty = S.diff; this.s.time = S.time; this.s.pitch = S.pitch; this.saveSettings();
+          if (kind === 'wc') { const wc = newWorldCup(TEAMS[S.a].code, S.overs); this.s.wcDiff = S.diff; this.saveSettings(); this.worldCupHub(); return; }
+          if (kind === 'nets') return this.startNets();
+          this.startMatch({ teams: [TEAMS[S.a], TEAMS[S.b]], overs: S.overs, userTeam: kind === 'watch' ? null : 0, difficulty: S.diff, pitch: S.pitch, time: S.time, mode: kind });
+        },
+      }, 'solid');
+    };
+    render();
+  }
+
+  settingsScreen(fromPause) {
+    const s = this.s;
+    const render = () => {
+      this.ui.show(`<div class="scr-h"><button class="back live" data-act="back" aria-label="Back">‹</button><h2>Settings</h2></div>
+        <div class="scr-b"><div class="opts">
+          <div class="opt"><label>Graphics</label>${seg('quality', [['auto', 'Auto'], ['low', 'Low'], ['med', 'Medium'], ['high', 'High']], s.quality)}</div>
+          <div class="opt"><label>Batting camera</label>${seg('camera', [['broadcast', 'Broadcast'], ['batter', 'Behind bat']], s.camera)}</div>
+          <div class="opt"><label>Sound</label>${seg('sound', [['true', 'On'], ['false', 'Off']], String(s.sound))}</div>
+          <div class="opt"><label>Voice commentary</label>${seg('voice', [['true', 'On'], ['false', 'Off']], String(s.voice))}</div>
+          <div class="opt"><label>Replays</label>${seg('replays', [['true', 'Auto'], ['false', 'Off']], String(s.replays))}</div>
+          <div class="opt"><label>Pitch marker (batting aid)</label>${seg('marker', [['true', 'Show'], ['false', 'Hide']], String(s.marker))}</div>
+          <div class="opt"><label>Running</label>${seg('autoRun', [['false', 'Manual'], ['true', 'Auto']], String(s.autoRun))}</div>
+          <div class="opt"><label>Arrow keys</label>${seg('keys', [['classic', '↑ = straight'], ['screen', '↑ = behind']], s.keys)}</div>
+        </div><p style="color:var(--muted);margin-top:14px">Graphics changes take full effect after reopening the game. Settings are saved on this device.</p></div>`, {
+        back: () => (fromPause ? (this.ui.clear(), this.pause()) : this.home()),
+        seg: (arg) => {
+          const [k, v] = arg.split(':');
+          s[k] = v === 'true' ? true : v === 'false' ? false : v;
+          if (k === 'sound') this.au.setOn(s.sound);
+          if (k === 'voice') this.au.voice = s.voice;
+          if (k === 'quality') this.w.applyQuality && this.w.applyQuality(s.quality);
+          this.w.settings.camera = s.camera;
+          this.saveSettings(); this.au.click(); render();
+        },
+      }, 'solid');
+    };
+    render();
+  }
+
+  helpScreen() {
+    const touch = isTouch();
+    this.ui.show(`<div class="scr-h"><button class="back live" data-act="back" aria-label="Back">‹</button><h2>How to play</h2></div>
+      <div class="scr-b"><div class="help">
+        <section><h4>Batting · touch</h4>
+          <svg class="swipe-demo" viewBox="0 0 240 120" aria-hidden="true"><rect x="0" y="0" width="240" height="120" rx="12" fill="#12306b"/><rect x="112" y="16" width="16" height="70" fill="#c8b386"/><circle cx="120" cy="30" r="6" fill="#fff"/>
+          <path d="M120 40 L70 100" stroke="#ffd23f" stroke-width="5" stroke-linecap="round"/><path d="M120 40 L120 108" stroke="#ffd23f" stroke-width="5" stroke-linecap="round" opacity=".6"/><path d="M120 40 L190 70" stroke="#ffd23f" stroke-width="5" stroke-linecap="round" opacity=".6"/>
+          <text x="40" y="112" fill="#fff" font-size="12">cover</text><text x="124" y="114" fill="#fff" font-size="12">straight</text><text x="186" y="64" fill="#fff" font-size="12">leg</text></svg>
+          <ul><li><b>Swipe</b> where you want the ball to go, starting as the ball arrives. Down-left is a cover drive, straight down goes back past the bowler, right goes to the leg side.</li>
+          <li><b>Flick fast</b> to drive. <b>Stroke gently</b> to push for a single. <b>Tap</b> to block.</li>
+          <li>Turn on <b>LOFT</b> to hit in the air. It's high risk and high reward.</li></ul></section>
+        <section><h4>Batting · keyboard</h4><ul>
+          <li><span class="kbd">←</span><span class="kbd">↑</span><span class="kbd">→</span><span class="kbd">↓</span> or WASD to aim (↑ = straight drive)</li>
+          <li><span class="kbd">Space</span> drive · <span class="kbd">Shift</span> loft · <span class="kbd">Q</span> push · <span class="kbd">E</span> block</li>
+          <li><span class="kbd">R</span> run · <span class="kbd">F</span> send back · <span class="kbd">L</span> toggle loft · <span class="kbd">Esc</span> pause</li>
+          <li>The mouse works like touch: click and drag to swipe.</li></ul></section>
+        <section><h4>Timing</h4><ul><li>Play as the ball reaches the batter. You'll see <b>Perfect</b>, <b>Good</b>, <b>Early</b> or <b>Late</b> after each shot.</li>
+          <li>Early shots go toward the leg side and late shots squarer on the off side. Badly mistimed shots find edges.</li>
+          <li>Pick the right shot for the ball: drive full balls, cut and pull short ones, and leave wide ones alone.</li></ul></section>
+        <section><h4>Running</h4><ul><li>Press <b>RUN</b> once the ball is hit. Press it again mid-run to come back for another. <b>BACK</b> cancels a run before halfway.</li>
+          <li>The RUN button turns <b>green</b> when a run is safe, <b>amber</b> when it's tight and <b>red</b> when it's risky.</li></ul></section>
+        <section><h4>Bowling</h4><ul><li>Pick a delivery (keys <span class="kbd">1</span>–<span class="kbd">8</span>), then ${touch ? 'drag the cyan marker on the pitch' : 'move the marker with the mouse or arrow keys'} to choose line and length.</li>
+          <li>Press <b>BOWL</b> (<span class="kbd">Space</span>), then tap again while the needle is in the <b>green</b> zone. Stop it in the red and it's a no-ball.</li>
+          <li>Good length on off stump is your bread and butter. Use yorkers at the death and bouncers as a surprise.</li></ul></section>
+        <section><h4>Tips</h4><ul><li>Tap the score bar for the full scorecard.</li><li>LBW decisions can be reviewed with DRS when you have reviews left.</li><li>Tap the screen to skip pauses between balls.</li></ul></section>
+      </div></div>`, { back: () => this.home() }, 'solid');
+  }
+
+  // ------------------------------------------------------------ match flow
+  startMatch(cfg, opts = {}) {
+    const id = ++this.flow;
+    this.au.init();
+    this.match = new Match(cfg);
+    this.fast = false; this.fieldPreset = 'auto';
+    this.w.setTeams(cfg.teams);
+    this.w.setTime(cfg.time || 'day');
+    this.w.stadium.drawScreen({ title: `${cfg.teams[0].code} v ${cfg.teams[1].code}`, line1: cfg.mode === 'wc' ? 'World Cup' : cfg.mode === 'challenge' ? 'Challenge' : `${cfg.overs}-over match`, line2: 'Maidaan' });
+    this.ui.clear(); this.ui.closeModal();
+    this.hud.show(false);
+    this.state = 'pre';
+    this.play.phase = 'idle';
+    this.w.setCam('menu');
+    if (opts.skipToss) return this.beginInnings(opts.batFirst ?? 0, opts.inningsOpts);
+    if (cfg.userTeam == null) {
+      const bat = Math.random() < 0.5 ? 0 : 1;
+      this.ui.toast(`${cfg.teams[1 - bat].name} won the toss and chose to bowl`, 2200);
+      this.wait(1.2, false).then(() => id === this.flow && this.beginInnings(bat));
+      return;
+    }
+    this.toss(id);
+  }
+
+  toss(id) {
+    const m = this.match, U = m.teams[m.cfg.userTeam], O = m.teams[1 - m.cfg.userTeam];
+    const card = this.ui.modal(`<h3>The toss</h3><div class="cb"><div class="toss" style="height:auto">
+      <div class="coin" id="coin">${badge(U)}</div><p>${esc(U.name)} captain, make the call.</p>
+      <div class="row2"><button class="btn pri" data-act="call" data-arg="H">Heads</button><button class="btn pri" data-act="call" data-arg="T">Tails</button></div></div></div>`, {
+      call: async (c) => {
+        this.au.click();
+        const coin = card.querySelector('#coin');
+        coin.classList.add('spin');
+        const res = Math.random() < 0.5 ? 'H' : 'T';
+        await this.wait(1.4, false);
+        if (id !== this.flow) return;
+        coin.textContent = res === 'H' ? 'H' : 'T';
+        const won = c === res;
+        const body = card.querySelector('.toss');
+        if (won) {
+          body.innerHTML = `<div class="coin">${res}</div><h3>You won the toss!</h3><p>What will you do first?</p><div class="row2"><button class="btn go" data-act="choose" data-arg="bat">Bat</button><button class="btn pri" data-act="choose" data-arg="bowl">Bowl</button></div>`;
+          this.ui.bind(body, { choose: (ch) => { this.ui.closeModal(); this.beginInnings(ch === 'bat' ? m.cfg.userTeam : 1 - m.cfg.userTeam); } });
+        } else {
+          const aiBat = Math.random() < 0.4;
+          body.innerHTML = `<div class="coin">${res}</div><h3>${esc(O.name)} won the toss</h3><p>They have chosen to ${aiBat ? 'bat' : 'bowl'} first.</p><div class="row2"><button class="btn go" data-act="ok">Let's play</button></div>`;
+          this.ui.bind(body, { ok: () => { this.ui.closeModal(); this.beginInnings(aiBat ? 1 - m.cfg.userTeam : m.cfg.userTeam); } });
+        }
+      },
+    });
+  }
+
+  beginInnings(batIdx, opts = {}) {
+    const m = this.match;
+    m.startInnings(batIdx, opts);
+    this.hud.show(true);
+    this.hud.update(m);
+    const inn = m.inn;
+    if (inn.target != null && !m.cfg.challenge) this.ui.toast(`${inn.bat.name} need ${inn.target} to win`, 2400);
+    this.w.stadium.drawScreen({ title: `${inn.bat.code} ${inn.runs}/${inn.wkts}`, line1: inn.target ? `Target ${inn.target}` : `${m.cfg.overs} overs`, line2: inn.bowl.name });
+    this.beginOver();
+  }
+
+  beginOver() {
+    const m = this.match, inn = m.inn;
+    if (!inn.bowler) {
+      const ch = m.cfg.challenge;
+      const filt = (list) => {
+        if (ch && ch.spinOnly) return list.filter((p) => !(BOWL_TYPES[p.bowlType] || {}).pace);
+        if ((ch && ch.paceOnly) || m.cfg.netsType === 'pace') return list.filter((p) => (BOWL_TYPES[p.bowlType] || {}).pace);
+        if (m.cfg.netsType === 'spin') return list.filter((p) => !(BOWL_TYPES[p.bowlType] || {}).pace);
+        return list;
+      };
+      if (this.userBowls()) return this.bowlerPicker();
+      let pool = filt(m.eligibleBowlers(inn));
+      if (!pool.length) pool = filt(inn.bowl.players.filter((p) => p.canBowl && p !== inn.lastBowler));
+      if (!pool.length) pool = inn.bowl.players.filter((p) => p.canBowl);
+      const sugg = m.aiPickBowler(inn);
+      m.setBowler(pool.includes(sugg) ? sugg : pool.sort((a, b) => b.bowl - a.bowl)[0]);
+    }
+    this.nextBall();
+  }
+
+  bowlerPicker() {
+    const m = this.match, inn = m.inn;
+    const max = m.fmt.maxBowlerOvers;
+    const sugg = m.aiPickBowler(inn);
+    const list = inn.bowl.players.filter((p) => p.canBowl && p.role !== 'WK');
+    const items = list.map((p) => {
+      const s = inn.bowlers.get(p.id);
+      const ov = m.oversBowled(inn, p);
+      const ok = p !== inn.lastBowler && ov < max;
+      const bt = BOWL_TYPES[p.bowlType];
+      return `<button class="li ${p === sugg ? 'on' : ''}" data-act="pick" data-arg="${p.id}" ${ok ? '' : 'disabled'}><div><b>${esc(p.name)}</b><br><span>${esc(bt.label)} · rating ${p.bowl}</span></div><div class="r">${s ? `${s.wkts}-${s.runs}` : '0-0'}<br><span>${fmtOvers(s ? s.balls : 0)}/${max} ov</span></div></button>`;
+    }).join('');
+    this.ui.modal(`<h3>Choose your bowler</h3><div class="cb"><p>Over ${Math.floor(inn.balls / 6) + 1} of ${inn.overs}. The suggested bowler is highlighted.</p><div class="list">${items}</div></div>`, {
+      pick: (id) => {
+        const p = list.find((x) => x.id === id);
+        if (!p) return;
+        this.ui.closeModal(); m.setBowler(p); this.au.click(); this.nextBall();
+      },
+    });
+  }
+
+  nextBall() {
+    const m = this.match, inn = m.inn;
+    this.resolving = false;
+    this.w.resetStumps(); this.w.clearHawk(); this.w.marker.visible = false; this.hud.hawk(null);
+    const userBats = this.userBats(), userBowls = this.userBowls();
+    const phase = m.phaseOf();
+    const bt = BOWL_TYPES[inn.bowler.bowlType] || BOWL_TYPES.RM;
+    const rrDiff = inn.target != null ? m.rrr() - m.crr() : 0;
+    const preset = userBowls && this.fieldPreset !== 'auto' ? this.fieldPreset : aiFieldPreset(phase, inn.wkts, rrDiff, bt.pace);
+    const diff = m.cfg.difficulty || 'pro';
+    const ctx = {
+      striker: m.strikerP(), nonStriker: m.nonStrikerP(), bowler: inn.bowler, keeper: m.keeper(), fieldingXI: inn.bowl.players,
+      userBats, userBowls, autoRun: !userBats || this.s.autoRun, difficulty: diff, pitch: m.cfg.pitch || 'balanced',
+      powerplay: m.isPowerplay(), phase, fieldPreset: preset, freeHit: inn.freeHit, aggression: m.aggression(),
+      runAggression: userBats ? 0.5 : clamp(m.aggression(), 0.2, 0.9), readyDelay: userBats ? 1.0 : m.cfg.userTeam == null ? 0.7 : 0.9,
+      lastVariation: this.lastVar,
+      catchBias: userBats ? ({ easy: -0.1, pro: -0.02, legend: 0.02 })[diff] : userBowls ? ({ easy: 0.06, pro: 0.02, legend: 0 })[diff] : 0,
+    };
+    this.play.setup(ctx);
+    this.rec = []; this.recT = -1;
+    this.w.setCam('broadcast', { cut: true });
+    this.hud.update(m);
+    this.state = 'match';
+    this.setupControls();
+    this.ballsSeen++;
+  }
+
+  setupControls() {
+    const p = this.play;
+    this.runBtn = null; this.backBtn = null;
+    this.hud.chips(null); this.hud.meter(null); this.w.target.visible = false;
+    if (this.userBats()) {
+      this.hud.controls(`<button class="cbtn loft ${this.loftOn ? 'on' : ''}" data-act="loft">Loft<small>${this.loftOn ? 'on' : 'off'}</small></button>
+        <div style="display:flex;gap:10px"><button class="cbtn back2" data-act="back">Back</button><button class="cbtn run" data-act="run">Run</button></div>`, {
+        loft: () => { this.loftOn = !this.loftOn; this.au.click(); this.setupControls(); },
+        run: () => this.play.callRun(), back: () => this.play.sendBack(),
+      });
+      this.runBtn = this.hud.ctrlEl.querySelector('.run'); this.backBtn = this.hud.ctrlEl.querySelector('.back2');
+      const showHint = this.ballsSeen < 14 || !isTouch();
+      this.hud.hint(!showHint ? '' : isTouch()
+        ? '<b>Swipe</b> where you want to hit: flick to drive, stroke to push, tap to block'
+        : '<span class="kbd">←↑→↓</span> aim · <span class="kbd">Space</span> drive · <span class="kbd">Shift</span> loft · <span class="kbd">Q</span> push · <span class="kbd">E</span> block · <span class="kbd">R</span> run');
+    } else if (this.userBowls()) {
+      const bw = this.match.inn.bowler;
+      const bt = BOWL_TYPES[bw.bowlType] || BOWL_TYPES.RM;
+      const vars = bt.pace ? PACE_VARIATIONS : spinVariations(bw.bowlType);
+      if (!vars.find((v) => v.key === this.bowlSel.variation)) this.bowlSel.variation = 'stock';
+      if (!this.bowlSel.target || this.bowlSel.bowler !== bw.id || this.bowlSel.hand !== p.hand) {
+        this.bowlSel.target = { x: p.offSign * 0.18, z: S_STUMPS_Z + (bt.pace ? 6.2 : 4.6) };
+        this.bowlSel.bowler = bw.id; this.bowlSel.hand = p.hand;
+      }
+      this.vars = vars;
+      this.hud.chips(vars, this.bowlSel.variation, { chip: (k) => this.selectVariation(k) });
+      this.setMarker(this.bowlSel.target.x, this.bowlSel.target.z);
+      this.hud.controls(`<button class="cbtn" data-act="field">Field<small>${this.fieldPreset}</small></button><button class="cbtn run" data-act="bowl">Bowl</button>`, {
+        field: () => { const order = ['auto', 'attack', 'balanced', 'defend']; this.fieldPreset = order[(order.indexOf(this.fieldPreset) + 1) % order.length]; this.au.click(); this.ui.toast(`Field: ${this.fieldPreset} (from next ball)`); this.setupControls(); },
+        bowl: () => this.bowlPress(),
+      });
+      this.hud.hint(isTouch() ? '<b>Drag</b> the marker · pick a ball · <b>BOWL</b> · tap in the <b>green</b>' : '<span class="kbd">1-8</span> ball · mouse/arrows place marker · <span class="kbd">Space</span> bowl, then again in the green');
+    } else {
+      this.hud.hint('');
+      this.hud.controls(`<button class="cbtn ${this.fast ? 'run' : ''}" data-act="fast">${this.fast ? '3×' : '1×'}<small>speed</small></button>`, {
+        fast: () => { this.fast = !this.fast; this.setupControls(); },
+      });
+    }
+  }
+
+  selectVariation(k) {
+    this.bowlSel.variation = k; this.au.click();
+    const p = this.play;
+    if (k === 'yorker') this.setMarker(p.offSign * 0.05, S_STUMPS_Z + 1.5);
+    if (k === 'bouncer') this.setMarker(-p.offSign * 0.1, S_STUMPS_Z + 11.2);
+    this.hud.chips(this.vars, k, { chip: (kk) => this.selectVariation(kk) });
+  }
+  setMarker(x, z) {
+    x = clamp(x, -1.5, 1.5); z = clamp(z, S_STUMPS_Z - 0.2, 3.2);
+    this.bowlSel.target = { x, z };
+    this.w.target.position.set(x, 0.025, z); this.w.target.visible = true;
+    const p = this.play;
+    const od = x * p.offSign;
+    const line = od > 0.55 ? 'wide outside off' : od > 0.14 ? 'outside off' : od > -0.14 ? 'at the stumps' : od > -0.4 ? 'leg stump' : 'down leg';
+    this.hud.hint(`<b>${esc(lengthName(z))}</b>, ${line}`);
+  }
+  bowlPress() {
+    const p = this.play;
+    if (p.phase === 'ready') {
+      this.au.init();
+      this.lastVar = this.bowlSel.variation;
+      p.startBowl({ variation: this.bowlSel.variation, target: this.bowlSel.target });
+      this.hud.chips(null); this.hud.hint('');
+      this.hud.controls(`<button class="cbtn run" data-act="rel">Release</button>`, { rel: () => this.meterPress() });
+    } else if (p.phase === 'runup') this.meterPress();
+  }
+  meterPress() { const r = this.play.meterPress(); if (r) this.hud.controls('', {}); }
+
+  // ------------------------------------------------------------ input
+  swipeDir(dx, dy) {
+    const cam = this.w.camera;
+    const R = new V3().setFromMatrixColumn(cam.matrixWorld, 0); R.y = 0; R.normalize();
+    const F = new V3().setFromMatrixColumn(cam.matrixWorld, 2); F.y = 0; F.normalize();
+    return R.multiplyScalar(dx).add(F.multiplyScalar(dy));
+  }
+  keyDir() {
+    const { kx, ky } = this.input.dir();
+    if (!kx && !ky) return null;
+    const cam = this.w.camera;
+    const R = new V3().setFromMatrixColumn(cam.matrixWorld, 0); R.y = 0; R.normalize();
+    if (this.s.keys === 'screen') { const F = new V3().setFromMatrixColumn(cam.matrixWorld, 2); F.y = 0; F.normalize(); return R.multiplyScalar(kx).add(F.multiplyScalar(-ky)); }
+    return R.multiplyScalar(kx).add(new V3(0, 0, ky));
+  }
+  groundAt(cx, cy) {
+    const el = this.w.renderer.domElement, r = el.getBoundingClientRect();
+    const v = new THREE.Vector2(((cx - r.left) / r.width) * 2 - 1, -((cy - r.top) / r.height) * 2 + 1);
+    this.ray.setFromCamera(v, this.w.camera);
+    const out = new V3();
+    return this.ray.ray.intersectPlane(this.plane, out) ? out : null;
+  }
+  shoot(kind, dir, ts) {
+    const p = this.play;
+    const theta = dir ? dirTheta(dir.x, dir.z, p.offSign) : 0;
+    const shot = { kind, theta: kind === 'defend' ? clamp(theta, -40, 40) : theta };
+    if (p.shot && this.provisional) { if (p.amendShot(shot)) { this.provisional = false; return; } }
+    if (p.phase !== 'delivery' || p.shot) return;
+    p.registerShot(shot, this.gameTimeAt(ts));
+    this.provisional = false;
+  }
+  onPointer(type, pt, e) {
+    this.au.init();
+    if (this.state === 'replay' && type === 'down') { this.skipReplay(); return; }
+    if (type === 'down' && this.waiting && this.state === 'match' && this.play.phase === 'deadwait') { this.skipWait(); return; }
+    if (this.state !== 'match' || this.paused || this.ui.modalOpen) return;
+    const p = this.play;
+    if (this.userBats()) {
+      if (type === 'down' && p.phase === 'delivery' && !p.shot) {
+        if (p.registerShot({ kind: 'defend', theta: 0 }, this.gameTimeAt(pt.t0))) this.provisional = true;
+      } else if (type === 'swipe') {
+        const dir = this.swipeDir(pt.dx, pt.dy);
+        const kind = pt.speed > 380 ? (this.loftOn ? 'loft' : 'ground') : 'push';
+        this.shoot(kind, dir, pt.t0);
+      }
+      return;
+    }
+    if (this.userBowls()) {
+      if (p.phase === 'ready' && (type === 'down' || type === 'move')) {
+        const g = this.groundAt(pt.x, pt.y);
+        if (g && Math.abs(g.x) < 2.2 && g.z > S_STUMPS_Z - 1.5 && g.z < 5) this.setMarker(g.x, g.z);
+      } else if (p.phase === 'runup' && type === 'down') this.meterPress();
+    }
+  }
+  onKey(code, down, e) {
+    if (!down) return;
+    this.au.init();
+    if (code === 'Escape' || code === 'KeyP') {
+      if (this.state === 'replay') return this.skipReplay();
+      if (this.ui.modalOpen && this.paused) { this.resume(); return; }
+      if (this.state === 'match') this.pause();
+      return;
+    }
+    if (this.state === 'replay' && (code === 'Space' || code === 'Enter')) return this.skipReplay();
+    if (this.state !== 'match' || this.paused || this.ui.modalOpen) return;
+    const p = this.play;
+    if (this.play.phase === 'deadwait' && this.waiting && (code === 'Space' || code === 'Enter')) { this.skipWait(); return; }
+    if (this.userBats()) {
+      const kinds = { Space: 'ground', ShiftLeft: 'loft', ShiftRight: 'loft', KeyQ: 'push', KeyE: 'defend', KeyJ: 'defend', KeyK: 'ground', KeyX: 'loft' };
+      if (kinds[code]) { if (p.phase === 'delivery') this.shoot(kinds[code], this.keyDir(), e.timeStamp); return; }
+      if (code === 'KeyR' || code === 'Enter') p.callRun();
+      if (code === 'KeyF' || code === 'Backspace') p.sendBack();
+      if (code === 'KeyL') { this.loftOn = !this.loftOn; this.setupControls(); }
+      return;
+    }
+    if (this.userBowls()) {
+      const n = code.startsWith('Digit') ? +code.slice(5) : 0;
+      if (n && this.vars && this.vars[n - 1] && p.phase === 'ready') this.selectVariation(this.vars[n - 1].key);
+      if (p.phase === 'ready') {
+        const t = this.bowlSel.target, st = 0.12;
+        const R = new V3().setFromMatrixColumn(this.w.camera.matrixWorld, 0);
+        if (code === 'ArrowLeft' || code === 'KeyA') this.setMarker(t.x - Math.sign(R.x || 1) * st, t.z);
+        if (code === 'ArrowRight' || code === 'KeyD') this.setMarker(t.x + Math.sign(R.x || 1) * st, t.z);
+        if (code === 'ArrowUp' || code === 'KeyW') this.setMarker(t.x, t.z - 0.4);
+        if (code === 'ArrowDown' || code === 'KeyS') this.setMarker(t.x, t.z + 0.4);
+      }
+      if (code === 'Space' || code === 'Enter') this.bowlPress();
+      if (code === 'KeyF') this.hud.ctrlEl.querySelector('[data-act=field]')?.click();
+    }
+  }
+
+  // ------------------------------------------------------------ dead ball
+  async onDead() {
+    this.resolving = true;
+    const id = this.flow;
+    const m = this.match, inn = m.inn, p = this.play;
+    const o = p.outcome;
+    const batter = m.strikerP(), bowler = inn.bowler;
+    const userSide = m.cfg.userTeam;
+    this.hud.meter(null); this.hud.chips(null);
+    if (o.lbw && o.lbw.appeal && !o.noBall && !inn.freeHit) { await this.lbwFlow(o); if (id !== this.flow) return; }
+    const runsBefore = inn.runs;
+    const ev = m.apply(o);
+    this.hud.update(m);
+    const fieldWon = o.wicket ? inn.bowlIdx === userSide : null;
+    // banners & sound
+    const nets = m.cfg.nets;
+    if (o.wicket) {
+      const b = inn.batters.find((x) => x.p === o.wicket.batter);
+      this.ui.banner('OUT', `${surname(o.wicket.batter.name)} ${b ? b.runs : ''} · ${dismissal({ ...o.wicket, bowler }).replace('&amp;', '&')}`, 'linear-gradient(90deg, transparent, rgba(198,40,40,.95) 15%, rgba(198,40,40,.95) 85%, transparent)');
+      this.w.stadium.flashBoards('out'); this.w.cheer(1);
+      if (userSide == null || fieldWon) this.au.cheer(1, 3); else this.au.groan();
+    } else if (o.boundary === 6) this.ui.banner('SIX', `${surname(batter.name)} · ${o.shot ? o.shot.name : ''}`, 'linear-gradient(90deg, transparent, rgba(122,60,255,.95) 15%, rgba(122,60,255,.95) 85%, transparent)');
+    else if (o.boundary === 4) this.ui.banner('FOUR', `${surname(batter.name)} · ${o.shot ? o.shot.name : ''}`);
+    else if (o.wide) this.ui.toast('Wide');
+    if (ev.freeHitNext) this.w.stadium.flashBoards('free');
+    const line = commentary(o, { batter, bowler, dive: false });
+    this.hud.ticker(line);
+    if (o.wicket || o.boundary) this.au.say(line);
+    for (const ms of ev.milestones) {
+      this.ui.toast(milestoneLine(ms), 2600);
+      if (ms.kind === 'bat') { const r = p.runners.find((x) => x.player === ms.p); if (r) r.setAnim('raiseBat', 0, 3); this.au.cheer(1, 3); }
+    }
+    this.w.stadium.drawScreen({ title: `${inn.bat.code} ${inn.runs}/${inn.wkts}`, line1: `${fmtOvers(inn.balls)} overs`, line2: o.wicket ? 'WICKET' : o.boundary === 6 ? 'SIX!' : o.boundary === 4 ? 'FOUR!' : inn.target ? `Need ${Math.max(0, inn.target - inn.runs)}` : '' });
+    this.trackRecords(o, batter);
+    const watchFast = userSide == null && this.fast;
+    const big = o.wicket || o.boundary;
+    await this.wait(nets ? 0.9 : big ? 2.0 : watchFast ? 0.4 : 1.2);
+    if (id !== this.flow) return;
+    if (big && this.s.replays && !watchFast && !nets && this.rec.length > 10) { await this.playReplay(o); if (id !== this.flow) return; }
+    if (ev.matchDone) return this.endMatch();
+    if (ev.inningsDone) return this.inningsBreak();
+    if (ev.overDone) {
+      const last = inn.overHist[inn.overHist.length - 1];
+      if (!nets) this.ui.toast(`End of over ${inn.balls / 6}: ${last.runs} run${last.runs === 1 ? '' : 's'} · ${inn.bat.code} ${inn.runs}/${inn.wkts}`, 1800);
+      await this.wait(nets ? 0.3 : 0.9);
+      if (id !== this.flow) return;
+      return this.beginOver();
+    }
+    this.nextBall();
+  }
+
+  trackRecords(o, batter) {
+    const m = this.match;
+    if (m.cfg.userTeam == null) return;
+    const r = store.records();
+    const inn = m.inn;
+    if (inn.batIdx === m.cfg.userTeam) {
+      if (o.boundary === 6) r.sixes++;
+      if (o.boundary === 4) r.fours++;
+      const b = inn.batters.find((x) => x.p === batter);
+      if (b && b.runs > r.hs) { r.hs = b.runs; r.hsName = batter.name; }
+    }
+    store.saveRecords(r);
+  }
+
+  async lbwFlow(o) {
+    const L = o.lbw, m = this.match, inn = m.inn;
+    const out = !!(o.wicket && o.wicket.kind === 'lbw');
+    this.ui.toast(out ? 'OUT — LBW' : 'NOT OUT', 1400);
+    inn.revBat = inn.revBat ?? inn.reviews; inn.revBowl = inn.revBowl ?? inn.reviews;
+    const batUser = this.userBats(), bowlUser = this.userBowls();
+    let review = false;
+    if (out && inn.revBat > 0) {
+      if (batUser) review = await this.askReview(`Out LBW · ${inn.revBat} review${inn.revBat > 1 ? 's' : ''} left`);
+      else review = !L.trueOut ? chance(0.8) : L.umpiresCall ? chance(0.3) : chance(0.08);
+    } else if (!out && inn.revBowl > 0) {
+      if (bowlUser) review = await this.askReview(`Not out · ${inn.revBowl} review${inn.revBowl > 1 ? 's' : ''} left`);
+      else review = L.clear ? chance(0.8) : L.trueOut ? chance(0.35) : chance(0.04);
+    }
+    if (!review) return;
+    await this.hawkEye(L, out);
+    let overturn;
+    if (out) overturn = !L.trueOut;
+    else overturn = L.trueOut && !L.umpiresCall && L.impact === 'In line' && L.wickets === 'Hitting';
+    const stays = !overturn;
+    if (overturn) {
+      if (out) { o.wicket = null; } else { o.wicket = { kind: 'lbw', batter: this.match.strikerP() }; o.lb = 0; o.runs = 0; o.byes = 0; }
+      this.ui.banner('Overturned', out ? 'Not out' : 'Out', 'linear-gradient(90deg, transparent, rgba(0,137,123,.95) 15%, rgba(0,137,123,.95) 85%, transparent)');
+    } else this.ui.banner('Umpire stays', out ? 'Out' : 'Not out', 'linear-gradient(90deg, transparent, rgba(60,60,60,.95) 15%, rgba(60,60,60,.95) 85%, transparent)');
+    if (stays && !L.umpiresCall) { if (out) inn.revBat--; else inn.revBowl--; }
+    await this.wait(1.6);
+  }
+  askReview(text) {
+    return new Promise((res) => {
+      const done = (v) => { this.hud.review(null); clearTimeout(tm); res(v); };
+      const tm = setTimeout(() => done(false), 7000);
+      this.hud.review(text, { yes: () => done(true), no: () => done(false) });
+    });
+  }
+  async hawkEye(L, out) {
+    const prev = this.state;
+    this.state = 'hawk';
+    this.w.hidePlayers = true;
+    this.hud.ui.hudEl.classList.add('replaying');
+    this.w.showHawk(L);
+    this.w.setCam('hawk', { view: 'back', cut: true });
+    const cls = (v) => (v === 'In line' || v === 'Hitting' ? 'ok' : v === "Umpire's call" ? 'uc' : 'no');
+    this.hud.hawk([['Pitching', L.pitched, cls(L.pitched === 'Outside off' || L.pitched === 'Full toss' ? 'In line' : L.pitched)], ['Impact', L.impact, cls(L.impact)], ['Wickets', L.wickets, cls(L.wickets)]], `DRS · ${out ? 'Out' : 'Not out'} on field`);
+    await this.wait(2.6, false);
+    this.w.setCam('hawk', { view: 'side' });
+    await this.wait(2.6, false);
+    this.hud.hawk(null); this.w.clearHawk();
+    this.w.hidePlayers = false;
+    this.hud.ui.hudEl.classList.remove('replaying');
+    this.w.setCam('broadcast', { cut: true });
+    this.state = prev;
+  }
+
+  // ------------------------------------------------------------ replay
+  playReplay(o) {
+    return new Promise((res) => {
+      const frames = this.rec.slice();
+      if (frames.length < 5) return res();
+      const contactIdx = frames.findIndex((f, i) => i > 0 && Math.hypot(f.ball[3], f.ball[5]) > 0 && f.ball[5] > 0.5);
+      const wk = o.wicket;
+      const first = wk && (wk.kind === 'bowled' || wk.kind === 'lbw') ? 'stump' : 'side';
+      const second = wk && wk.kind === 'runout' ? 'high' : 'follow';
+      this.replay = { frames, i: 0, t: frames[0].t, speed: 0.42, res, first, second, contactT: contactIdx > 0 ? frames[contactIdx].t : frames[Math.floor(frames.length / 3)].t, end: frames[frames.length - 1].t };
+      this.state = 'replay';
+      this.w.resetStumps();
+      this.w.setCam('replay', { view: first, cut: true });
+      this.hud.replayTag(true);
+      this.ui.hudEl.classList.add('replaying');
+    });
+  }
+  stepReplay(dt) {
+    const R = this.replay;
+    if (!R) return null;
+    R.t += dt * R.speed;
+    if (R.t >= R.end) { this.endReplay(); return null; }
+    const F = R.frames;
+    while (R.i < F.length - 2 && F[R.i + 1].t <= R.t) R.i++;
+    const a = F[R.i], b = F[R.i + 1] || a;
+    const u = b.t > a.t ? clamp((R.t - a.t) / (b.t - a.t), 0, 1) : 0;
+    if (!R.switched && R.t > R.contactT + 0.25) { R.switched = true; this.w.setCam(R.second === 'follow' ? 'follow' : 'replay', { view: R.second, cut: true }); }
+    const actors = a.actors.map((x, k) => {
+      const y = b.actors[k] && b.actors[k].id === x.id && b.actors[k].ump === x.ump ? b.actors[k] : x;
+      let df = y.face - x.face; while (df > Math.PI) df -= 2 * Math.PI; while (df < -Math.PI) df += 2 * Math.PI;
+      return { ...x, x: x.x + (y.x - x.x) * u, z: x.z + (y.z - x.z) * u, face: x.face + df * u, animT: y.anim === x.anim ? x.animT + (y.animT - x.animT) * u : x.animT };
+    });
+    const ball = a.ball.map((v, k) => v + (b.ball[k] - v) * u);
+    return { actors, ball, stumps: u > 0.5 ? b.stumps : a.stumps };
+  }
+  skipReplay() { if (this.state === 'replay') this.endReplay(); }
+  endReplay() {
+    const R = this.replay;
+    this.replay = null;
+    this.state = 'match';
+    this.hud.replayTag(false);
+    this.ui.hudEl.classList.remove('replaying');
+    this.w.setCam('broadcast', { cut: true });
+    if (R) R.res();
+  }
+
+  // ------------------------------------------------------------ breaks & results
+  inningsBreak() {
+    const m = this.match;
+    const i1 = m.innings[0];
+    this.state = 'break';
+    if (m.cfg.challenge && m.cfg.challenge.role !== 'super') return this.endMatch();
+    const userChase = m.cfg.userTeam != null && i1.bowlIdx === m.cfg.userTeam;
+    this.ui.modal(`<h3>Innings break</h3><div class="cb">
+      <div class="mini"><b>${esc(i1.bat.name)} ${i1.runs}/${i1.wkts}</b><span>${fmtOvers(i1.balls)} overs · run rate ${m.crr(i1).toFixed(2)}</span></div>
+      <p style="font-size:20px;color:#fff;margin-top:12px">${esc(i1.bowl.name)} need <b style="color:var(--gold)">${i1.runs + 1}</b> to win from ${i1.overs * 6} balls.</p>
+      ${wagonSVG(i1)}</div>
+      <div class="cf"><button class="btn" data-act="card">Scorecard</button><button class="btn pri" data-act="go">${userChase ? 'Start the chase' : m.cfg.userTeam == null ? 'Continue' : 'Defend it'}</button></div>`, {
+      card: () => this.showScorecard(true),
+      go: () => { this.ui.closeModal(); this.beginInnings(1 - i1.batIdx, m.cfg.challenge ? { wkts: m.cfg.challenge.wkts } : {}); },
+    });
+  }
+
+  endMatch() {
+    const m = this.match;
+    this.state = 'result';
+    this.hud.hint(''); this.hud.controls('', {});
+    const res = m.result || m.finishMatch();
+    const ch = m.cfg.challenge;
+    const userIdx = m.cfg.userTeam;
+    const won = userIdx != null && res.winner === userIdx;
+    let starsN = 0;
+    if (ch) starsN = ch.stars(this.challengeResult(m, ch));
+    if (!m.booked) {
+      m.booked = true;
+      if (userIdx != null && !m.cfg.nets) { const r = store.records(); r.matches++; if (won) r.wins++; store.saveRecords(r); }
+      if (won || userIdx == null) { this.w.cheer(1.4); this.w.startWave(); this.au.cheer(1.3, 4); }
+      if (ch) saveStars(ch.id, starsN);
+      if (m.cfg.mode === 'wc') {
+        const wc = loadWC();
+        const f = wc && wc.fixtures.find((x) => x.id === m.cfg.fixtureId);
+        if (f && !f.res) { f.res = fixtureResult(m, f.a, f.b); advance(wc); simPending(wc); saveWC(wc); }
+      }
+    }
+    let starsHtml = '';
+    if (ch) starsHtml = `<div class="stars" style="font-size:42px;text-align:center">${'★'.repeat(starsN)}<i>${'★'.repeat(3 - starsN)}</i></div><p style="text-align:center">${esc(ch.goal)}</p>`;
+    const wcBtn = m.cfg.mode === 'wc' ? '<button class="btn pri" data-act="wc">Continue</button>' : '';
+    const title = ch ? (ch.stars(this.challengeResult(m, ch)) > 0 ? 'Challenge complete' : 'Challenge failed')
+      : res.tie ? 'Match tied' : res.winner == null ? 'No result' : `${m.teams[res.winner].name} win`;
+    const motm = res.motm;
+    const innHtml = m.innings.map((inn) => `<div class="mini"><b>${esc(inn.bat.code)} ${inn.runs}/${inn.wkts}</b><span>${fmtOvers(inn.balls)} ov</span></div>`).join('');
+    const userInn = m.innings.find((i) => i.batIdx === (userIdx ?? 0)) || m.innings[0];
+    this.ui.modal(`<h3>${esc(title)}</h3><div class="cb">
+      ${starsHtml}
+      <div class="result-big" style="font-size:22px;color:var(--muted)">${esc(res.text || '')}</div>
+      <div class="inn2">${innHtml}</div>
+      ${motm && !ch ? `<div class="motm"><div><span>Player of the match</span><b>${esc(motm.p.name)}</b><span>${esc(motm.team.name)} · ${esc(motm.line)}</span></div></div>` : ''}
+      ${wagonSVG(userInn)}</div>
+      <div class="cf"><button class="btn" data-act="card">Scorecard</button>${ch ? '<button class="btn" data-act="retry">Retry</button><button class="btn pri" data-act="chal">Challenges</button>' : wcBtn || '<button class="btn" data-act="menu">Menu</button><button class="btn pri" data-act="again">Rematch</button>'}</div>`, {
+      card: () => this.showScorecard(true),
+      menu: () => this.home(),
+      again: () => this.startMatch({ ...m.cfg }),
+      retry: () => this.startChallenge(ch),
+      chal: () => this.challengesScreen(),
+      wc: () => this.worldCupHub(),
+    }, true);
+  }
+
+  challengeResult(m, ch) {
+    const userIdx = m.cfg.userTeam;
+    if (ch.role === 'super') {
+      const res = m.result;
+      const [a, b] = m.innings;
+      const won = res && res.winner === userIdx;
+      return { won, margin: a && b ? Math.abs(a.runs - b.runs) : 0 };
+    }
+    const inn = m.innings[0];
+    const sixes = inn.batters.reduce((s, b) => s + b.sixes, 0);
+    const ballsLeft = inn.overs * 6 - inn.balls;
+    if (ch.role === 'bat') {
+      const won = ch.target ? inn.runs >= ch.target : true;
+      return { won, runs: inn.runs, ballsLeft: won ? ballsLeft : 0, wktsLost: inn.wkts - ch.wkts, sixes };
+    }
+    const won = inn.runs < ch.target;
+    return { won, conceded: inn.runs, wktsTaken: inn.wkts - ch.wkts };
+  }
+
+  showScorecard(stack) {
+    const m = this.match; if (!m) return;
+    const wasPaused = this.paused;
+    if (this.state === 'match' && !stack && !this.paused) { this.paused = true; }
+    let idx = m.innings.length - 1;
+    const prevHtml = stack ? this.ui.modalEl.innerHTML : null;
+    const render = () => {
+      this.ui.modal(`<h3>Scorecard</h3><div class="tabs">${m.innings.map((inn, i) => `<button class="${i === idx ? 'on' : ''}" data-act="tab" data-arg="${i}">${esc(inn.bat.code)} ${inn.runs}/${inn.wkts}</button>`).join('')}</div>
+        <div class="cb">${scorecardHTML(m, idx)}</div><div class="cf"><button class="btn pri" data-act="close">Close</button></div>`, {
+        tab: (a) => { idx = +a; render(); },
+        close: () => {
+          if (prevHtml) { this.ui.modalEl.innerHTML = prevHtml; this.rebindAfterStack(); }
+          else { this.ui.closeModal(); if (!wasPaused) this.paused = false; }
+        },
+      }, true);
+    };
+    render();
+  }
+  rebindAfterStack() {
+    // simplest: re-open the relevant break/result modal
+    const m = this.match;
+    if (this.state === 'result') this.endMatch();
+    else if (this.state === 'break') this.inningsBreak();
+    else this.pause();
+  }
+
+  pause() {
+    if (!this.match || this.state === 'result' || this.state === 'menu') return;
+    this.paused = true;
+    const m = this.match;
+    const canSim = !m.cfg.challenge && !m.cfg.nets;
+    this.ui.modal(`<h3>Paused</h3><div class="cb"><div class="list">
+      <button class="li" data-act="resume"><b>Resume</b><span class="r">Esc</span></button>
+      <button class="li" data-act="card"><b>Scorecard</b></button>
+      <button class="li" data-act="cam"><b>Camera: ${this.s.camera === 'batter' ? 'Behind bat' : 'Broadcast'}</b><span class="r">switch</span></button>
+      <button class="li" data-act="snd"><b>Sound: ${this.s.sound ? 'On' : 'Off'}</b><span class="r">switch</span></button>
+      ${canSim ? '<button class="li" data-act="simOver"><b>Simulate to end of over</b></button><button class="li" data-act="simInn"><b>Simulate this innings</b></button>' : ''}
+      ${m.cfg.nets ? '<button class="li" data-act="quit"><b>End nets session</b></button>' : '<button class="li" data-act="quit"><b>Quit to menu</b><span class="r">progress is lost</span></button>'}
+      </div></div>`, {
+      resume: () => this.resume(),
+      card: () => this.showScorecardFromPause(),
+      cam: () => { this.s.camera = this.s.camera === 'batter' ? 'broadcast' : 'batter'; this.w.settings.camera = this.s.camera; this.saveSettings(); this.pause(); },
+      snd: () => { this.s.sound = !this.s.sound; this.au.setOn(this.s.sound); this.saveSettings(); this.pause(); },
+      simOver: () => this.simNow(true),
+      simInn: () => this.simNow(false),
+      quit: () => { this.paused = false; if (m.cfg.mode === 'wc') this.worldCupHub(); else this.home(); },
+    });
+  }
+  showScorecardFromPause() {
+    const m = this.match;
+    let idx = m.innings.length - 1;
+    const render = () => this.ui.modal(`<h3>Scorecard</h3><div class="tabs">${m.innings.map((inn, i) => `<button class="${i === idx ? 'on' : ''}" data-act="tab" data-arg="${i}">${esc(inn.bat.code)} ${inn.runs}/${inn.wkts}</button>`).join('')}</div><div class="cb">${scorecardHTML(m, idx)}</div><div class="cf"><button class="btn pri" data-act="close">Back</button></div>`, { tab: (a) => { idx = +a; render(); }, close: () => this.pause() }, true);
+    render();
+  }
+  resume() { this.ui.closeModal(); this.paused = false; this.lastTickPerf = performance.now(); }
+
+  simNow(untilOver) {
+    const m = this.match;
+    this.ui.closeModal(); this.paused = false;
+    this.flow++;
+    if (this.play.phase !== 'deadwait' && m.inn.thisOver.length === 0 && !untilOver && false) { /* noop */ }
+    // discard the ball in progress
+    const ev = simulate(m, { untilOverEnd: untilOver });
+    this.hud.update(m);
+    this.resolving = true;
+    this.play.phase = 'idle';
+    if (ev && ev.matchDone) return this.endMatch();
+    if (ev && ev.inningsDone) return this.inningsBreak();
+    this.beginOver();
+  }
+
+  // ------------------------------------------------------------ modes
+  startNets() {
+    const S = this.sel;
+    const user = TEAMS[S.a];
+    const opp = TEAMS.filter((t) => t !== user).sort((a, b) => b.bowlR - a.bowlR)[0];
+    this.startMatch({ teams: [user, opp], overs: 9999, userTeam: 0, difficulty: S.diff, pitch: S.pitch, time: S.time, mode: 'nets', nets: true, netsType: S.nb || 'pace' }, { skipToss: true, batFirst: 0 });
+  }
+
+  challengesScreen() {
+    this.leaveMatch();
+    const stars = challengeStars();
+    const team = TEAMS[store.get('team', 0)];
+    this.ui.show(`<div class="scr-h"><button class="back live" data-act="back" aria-label="Back">‹</button><h2>Challenges</h2><span style="color:var(--muted)">Playing as ${badge(team)}</span></div>
+      <div class="scr-b"><div class="list">${CHALLENGES.map((c) => `<button class="li" data-act="go" data-arg="${c.id}"><div><b>${esc(c.title)}</b><br><span>${esc(c.desc)}</span><br><span style="color:#d8e1f5">${esc(c.goal)}</span></div><div class="r stars">${'★'.repeat(stars[c.id] || 0)}<i>${'★'.repeat(3 - (stars[c.id] || 0))}</i></div></button>`).join('')}</div></div>`, {
+      back: () => this.home(),
+      go: (id) => this.startChallenge(CHALLENGES.find((c) => c.id === id)),
+    }, 'solid');
+  }
+  startChallenge(ch) {
+    const user = TEAMS[store.get('team', 0)];
+    let opp = teamByCode(ch.opp); if (opp === user) opp = TEAMS.find((t) => t !== user);
+    const cfg = { teams: [user, opp], overs: ch.overs, userTeam: 0, difficulty: this.s.difficulty, pitch: ch.pitch || 'balanced', time: 'night', mode: 'challenge', challenge: { ...ch, single: ch.role !== 'super' } };
+    if (ch.role === 'super') return this.startMatch(cfg, { skipToss: true, batFirst: 0, inningsOpts: { wkts: ch.wkts } });
+    const batFirst = ch.role === 'bat' ? 0 : 1;
+    this.startMatch(cfg, { skipToss: true, batFirst, inningsOpts: { wkts: ch.wkts, target: ch.target ?? null } });
+  }
+
+  worldCupHub() {
+    this.leaveMatch();
+    const wc = loadWC();
+    if (!wc) return this.teamSetup('wc');
+    const T = (c) => teamByCode(c);
+    const table = (g) => `<div class="grp"><h4>Group ${g}</h4><table class="table-wc"><thead><tr><th>Team</th><th>P</th><th>W</th><th>L</th><th>Pts</th><th>NRR</th></tr></thead><tbody>${standings(wc, g).map((r, i) => `<tr class="${r.code === wc.user ? 'me' : ''}"><td>${i + 1}. ${esc(T(r.code).name)}</td><td>${r.p}</td><td>${r.w}</td><td>${r.l}</td><td>${r.pts}</td><td>${r.nrr >= 0 ? '+' : ''}${r.nrr.toFixed(2)}</td></tr>`).join('')}</tbody></table></div>`;
+    const nf = nextUserFixture(wc);
+    const alive = userAlive(wc);
+    const fxRow = (f) => `<div class="fx ${f.a === wc.user || f.b === wc.user ? 'me' : ''}"><div><b>${esc(T(f.a).name)} v ${esc(T(f.b).name)}</b><br><span style="color:var(--muted)">${f.stage === 'group' ? `Group ${f.g}` : f.stage === 'semi' ? 'Semi-final' : 'Final'}${f.res ? ` · ${esc(f.res.text)}` : ''}</span></div><div>${f.res ? `${f.res.sa}/${f.res.wa} · ${f.res.sb}/${f.res.wb}` : ''}</div></div>`;
+    const ko = wc.fixtures.filter((f) => f.stage !== 'group');
+    const recent = wc.fixtures.filter((f) => f.res && f.stage === 'group').slice(-6).reverse();
+    let headline;
+    if (wc.stage === 'done') headline = `<div class="trophy">🏆</div><div class="result-big" style="text-align:center">${esc(T(wc.champion).name)} are world champions${wc.champion === wc.user ? '!' : ''}</div>`;
+    else if (nf) headline = `<div class="mini"><span>Next match · ${nf.stage === 'group' ? `Group ${nf.g}` : nf.stage === 'semi' ? 'Semi-final' : 'FINAL'}</span><b>${esc(T(nf.a).name)} v ${esc(T(nf.b).name)}</b><span>${wc.overs} overs a side</span></div>`;
+    else if (!alive) headline = '<div class="mini"><b>Knocked out</b><span>Simulate the rest to see who lifts the trophy.</span></div>';
+    else headline = '<div class="mini"><b>Waiting on other results</b></div>';
+    this.ui.show(`<div class="scr-h"><button class="back live" data-act="back" aria-label="Back">‹</button><h2>World Cup</h2>${badge(T(wc.user))}</div>
+      <div class="scr-b">${headline}
+        <div class="inn2" style="margin-top:12px"><div>${table('A')}</div><div>${table('B')}</div></div>
+        ${ko.length ? `<h4 style="margin:6px 0;letter-spacing:.2em;color:var(--muted)">KNOCKOUTS</h4>${ko.map(fxRow).join('')}` : ''}
+        ${recent.length ? `<h4 style="margin:12px 0 6px;letter-spacing:.2em;color:var(--muted)">RESULTS</h4>${recent.map(fxRow).join('')}` : ''}
+      </div>
+      <div class="scr-f"><button class="btn" data-act="reset">New tournament</button>${wc.stage !== 'done' ? (nf ? '<button class="btn pri" data-act="play">Play next match</button>' : '<button class="btn pri" data-act="simall">Simulate the rest</button>') : ''}</div>`, {
+      back: () => this.home(),
+      reset: () => { clearWC(); this.teamSetup('wc'); },
+      simall: () => { simPending(wc, true); for (let k = 0; k < 4; k++) { advance(wc); simPending(wc, true); } saveWC(wc); this.worldCupHub(); },
+      play: () => {
+        simPending(wc);
+        const f = nextUserFixture(wc);
+        if (!f) return this.worldCupHub();
+        const userFirst = f.a === wc.user;
+        const teams = userFirst ? [T(f.a), T(f.b)] : [T(f.b), T(f.a)];
+        this.startMatch({ teams, overs: wc.overs, userTeam: 0, difficulty: this.s.wcDiff || this.s.difficulty, pitch: pick(['balanced', 'balanced', 'green', 'dusty', 'flat']), time: f.stage === 'final' ? 'night' : pick(['day', 'night', 'sunset']), mode: 'wc', fixtureId: f.id });
+      },
+    }, 'solid');
+  }
+}
