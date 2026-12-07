@@ -55,4 +55,4 @@ npm install
 node build.mjs        # writes dist/index.html (single file) and dist/pwa/index.html
 ```
 
-Third-party code: three.js (MIT licence), see `THIRD_PARTY_LICENSES.txt`.
+Third-party code: three.js (MIT licence), see `NOTICE.txt`.

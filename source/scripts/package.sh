@@ -9,7 +9,7 @@ cp dist/pwa/index.html $R/
 cp pwa/sw.js pwa/manifest.webmanifest pwa/README.md $R/
 mkdir -p $R/icons && cp dist/pwa/icons/*.png $R/icons/
 touch $R/.nojekyll
-{ echo "three.js"; echo "https://github.com/mrdoob/three.js"; echo; cat node_modules/three/LICENSE; } > $R/THIRD_PARTY_LICENSES.txt
+{ echo "three.js"; echo "https://github.com/mrdoob/three.js"; echo; cat node_modules/three/LICENSE; } > $R/NOTICE.txt
 mkdir -p $R/source && cp -r src tpl build.mjs $R/source/ && mkdir -p $R/source/scripts && cp scripts/icons.py scripts/package.sh $R/source/scripts/ && cp -r pwa $R/source/
 cat > $R/source/package.json <<'PKG'
 {
