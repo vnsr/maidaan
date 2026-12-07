@@ -331,6 +331,14 @@ export class World {
         pos = new V3(Math.sin(a) * 92, 30, Math.cos(a) * 92); look = new V3(0, 1, 0); fov = this.fovFor(60, 30); k = 1.5;
         break;
       }
+      case 'flyover': {
+        // slow, low sweep around the ground before the toss
+        const a = c.t * 0.11 + 2.4;
+        const R = 78 - 14 * Math.sin(c.t * 0.21);
+        pos = new V3(Math.sin(a) * R, 14 + 7 * Math.sin(c.t * 0.17 + 1), Math.cos(a) * R);
+        look = new V3(0, 0.5, 0); fov = this.fovFor(52, 28); k = 2;
+        break;
+      }
       case 'broadcast': {
         const bat = this.settings.camera === 'batter';
         if (bat) { pos = new V3(0, 1.75, -15.5); look = new V3(0, 1.1, 6); fov = this.fovFor(portrait ? 58 : 66, 34); }

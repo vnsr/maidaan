@@ -2,17 +2,21 @@ import { pick, surname } from '../core/util.js';
 
 const T = {
   six: [
+    'Picked up and dispatched! {b} clears {r} with plenty to spare.', 'That is a monster from {b}. Somebody in the crowd has a souvenir.', 'Off the middle and gone. {b} makes it look effortless.', 'Straight into the second tier! {b} has teed off.',
     '{b} launches it over {r} — that is HUGE!', 'SIX! {b} clears the rope with ease.', 'Into the stands! {b} has middled that one.',
     'Massive hit from {b}, that sailed over {r}.', 'Gone, all the way! {b} sends it into orbit.', 'Clean strike, maximum! {b} picks the length early.',
   ],
   four: [
+    'Pierced the field! {b} finds {r} and it hits the rope.', 'Short and punished. {b} rifles it away for four.', 'Pure timing from {b}, the fielder at {r} barely moved.', 'Width offered, width taken. Four to {b}.',
     'FOUR! {b} threads it through {r}.', 'Glorious {s} from {b} — races away for four.', 'Beautifully timed by {b}, no stopping that.',
     "Four more! {b} finds the gap at {r}.", 'Crunched! {b} sends it skidding to the rope.', 'Elegant {s}, {b} just leans into it. Four.',
   ],
   edgeFour: ['Thick edge and it runs away to third man. Four, not entirely convincing.', 'Edged... and it flies past the slips for four!'],
-  bowled: ['BOWLED HIM! {w} rattles the stumps.', 'Timber! {b} is cleaned up by {w}.', "Through the gate! {w} knocks back {b}'s off stump.", 'The stumps are a mess — {w} gets his man!'],
+  bowled: [
+    'Missed it and the off stump is cartwheeling! {w} strikes.', 'Plays all around it. {b} is bowled.','BOWLED HIM! {w} rattles the stumps.', 'Timber! {b} is cleaned up by {w}.', "Through the gate! {w} knocks back {b}'s off stump.", 'The stumps are a mess — {w} gets his man!'],
   playedOn: ['Dragged on! {b} chops it onto his own stumps.', 'Inside edge and onto the stumps — {b} has to go.'],
-  caught: ['Up in the air... and TAKEN! {f} makes no mistake.', '{b} picks out {f}. That is a simple catch.', 'Caught! {f} pouches it, {w} strikes.', "Top edge... {f} is under it... and holds on!"],
+  caught: [
+    'Skied... and safely taken by {f}. {w} has his man.', 'Holed out! {b} finds {f} in the deep.','Up in the air... and TAKEN! {f} makes no mistake.', '{b} picks out {f}. That is a simple catch.', 'Caught! {f} pouches it, {w} strikes.', "Top edge... {f} is under it... and holds on!"],
   caughtBehind: ['Edged and taken! {f} does the rest behind the stumps.', 'Feather of an edge and the keeper gobbles it up. {w} is pumped!'],
   caughtDive: ['WHAT A CATCH! {f} flies through the air and clings on!', 'Stunner! {f} dives full length and holds it!'],
   cAndB: ['Caught and bowled! {w} takes a sharp return catch.'],
@@ -25,11 +29,15 @@ const T = {
   bowlerRead: ['{w} saw {b} coming and dragged it wide.'],
   runout: ['Direct hit! {b} is short of his ground. Run out!', 'Mix-up in the middle and {b} has to walk. Run out!', 'Brilliant work from {f}, {b} is run out!'],
   drop: ['Dropped! {f} puts down a chance.', "That's gone to ground! {f} will want that one back."],
-  dot: ['Solid in defence from {b}.', 'Good ball, {b} watchful.', 'Dot ball. {w} keeps it tight.', 'Straight to the fielder, no run.', '{b} blocks it back to the bowler.'],
-  beaten: ['Beaten! Past the outside edge.', 'Whoosh! {w} beats the bat.', 'Played and missed. Lovely delivery from {w}.'],
+  dot: [
+    'Beaten for pace? No, {b} gets bat on it, but no run.', 'Tight line from {w}, {b} can only tap it back.', '{w} keeps it on a length. No run.', 'Good fielding stops the single.','Solid in defence from {b}.', 'Good ball, {b} watchful.', 'Dot ball. {w} keeps it tight.', 'Straight to the fielder, no run.', '{b} blocks it back to the bowler.'],
+  beaten: [
+    'Jaffa! That one jagged past the edge.', '{b} was squared up there. Lucky to survive.','Beaten! Past the outside edge.', 'Whoosh! {w} beats the bat.', 'Played and missed. Lovely delivery from {w}.'],
   leave: ['Left alone outside off.', '{b} shoulders arms.'],
-  one: ['Pushed into the gap for a single.', 'Quick single, good running.', 'Worked away for one.', 'They take an easy single.'],
-  two: ['Placed well, they come back for two.', 'Good running, two more.', 'Hustled two there.'],
+  one: [
+    'Dropped at their feet and they scamper through.', 'Rotates the strike nicely.', 'Into the leg side for one.','Pushed into the gap for a single.', 'Quick single, good running.', 'Worked away for one.', 'They take an easy single.'],
+  two: [
+    'Placed wide of the sweeper, they get two.', 'Turned hard for two, good throw just too late.','Placed well, they come back for two.', 'Good running, two more.', 'Hustled two there.'],
   three: ['They run three! Great running between the wickets.'],
   wide: ['Wide called. Strayed down the leg side.', 'Too wide, the umpire stretches his arms.'],
   noball: ['No ball! Free hit coming up.', 'He has overstepped. Free hit next!'],

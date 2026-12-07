@@ -115,6 +115,81 @@ export function wagonSVG(inn) {
   return `<svg class="wagon" viewBox="0 0 200 200" role="img" aria-label="Wagon wheel"><ellipse cx="100" cy="100" rx="${62 * s}" ry="${68 * s}" fill="#1b5e2a" stroke="#e8eefc" stroke-opacity=".5"/><ellipse cx="100" cy="100" rx="38" ry="44" fill="none" stroke="#fff" stroke-opacity=".25" stroke-dasharray="3 3"/><rect x="97" y="86" width="6" height="28" fill="#c8b386"/>${lines}</svg>`;
 }
 
+// ---------------- match charts (Manhattan + worm) ----------------
+// Two innings, validated pair on the dark panel surface: blue then orange. Text stays in text inks.
+const SER = ['#338ced', '#e76624'];
+const SURF = '#0f1f45';
+function overSeries(inn) {
+  const ov = inn.overHist.map((o) => ({ runs: o.runs, w: o.balls.filter((b) => b.w).length }));
+  if (inn.thisOver.length) ov.push({ runs: inn.thisOver.reduce((a, b) => a + b.runs, 0), w: inn.thisOver.filter((b) => b.w).length, part: true });
+  return ov;
+}
+function niceStep(max, ticks = 4) {
+  const raw = max / ticks, p = 10 ** Math.floor(Math.log10(raw || 1)), n = raw / p;
+  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p;
+}
+function chartInnings(m) { return m.innings.filter((i) => !i.so).slice(0, 2); }
+function legendHTML(inns) {
+  return `<div class="clg">${inns.map((inn, i) => `<span><i style="background:${SER[i]}"></i>${esc(inn.bat.code)} ${inn.runs}/${inn.wkts}</span>`).join('')}<span><i class="wk"></i>wicket</span></div>`;
+}
+export function manhattanSVG(m) {
+  const inns = chartInnings(m);
+  const data = inns.map(overSeries);
+  const n = Math.max(1, ...data.map((d) => d.length), m.cfg.overs < 1000 ? Math.min(m.cfg.overs, 50) : 1);
+  const maxR = Math.max(12, ...data.flat().map((o) => o.runs));
+  const step = niceStep(maxR), top = Math.ceil(maxR / step) * step;
+  const X0 = 26, X1 = 314, Y0 = 136, Y1 = 12, gw = (X1 - X0) / n;
+  const gap = gw > 10 ? 2 : 1;
+  const bw = Math.max(1.2, (gw - gap * (inns.length + 1)) / Math.max(1, inns.length));
+  const y = (v) => Y0 - ((Y0 - Y1) * v) / top;
+  let g = '';
+  for (let v = 0; v <= top; v += step) g += `<line x1="${X0}" x2="${X1}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}" stroke="#fff" stroke-opacity="${v ? 0.08 : 0.3}"/><text x="${X0 - 5}" y="${(y(v) + 3.5).toFixed(1)}" text-anchor="end" class="ax">${v}</text>`;
+  const lblEvery = n <= 10 ? 1 : n <= 20 ? 5 : 10;
+  for (let o = 1; o <= n; o++) if (o % lblEvery === 0 || o === 1) g += `<text x="${(X0 + gw * (o - 0.5)).toFixed(1)}" y="${Y0 + 13}" text-anchor="middle" class="ax">${o}</text>`;
+  let bars = '';
+  data.forEach((d, k) => d.forEach((o, i) => {
+    const x = X0 + gw * i + gap + k * (bw + gap);
+    const h = Math.max(0.0001, Y0 - y(o.runs));
+    const r = Math.min(4, bw / 2, h);
+    const yt = Y0 - h;
+    // rounded data-end only (top), square at the baseline
+    bars += `<path d="M${x.toFixed(1)} ${Y0} V${(yt + r).toFixed(1)} Q${x.toFixed(1)} ${yt.toFixed(1)} ${(x + r).toFixed(1)} ${yt.toFixed(1)} H${(x + bw - r).toFixed(1)} Q${(x + bw).toFixed(1)} ${yt.toFixed(1)} ${(x + bw).toFixed(1)} ${(yt + r).toFixed(1)} V${Y0} Z" fill="${SER[k]}"><title>${esc(inns[k].bat.code)} over ${i + 1}: ${o.runs} run${o.runs === 1 ? '' : 's'}${o.w ? `, ${o.w} wicket${o.w > 1 ? 's' : ''}` : ''}</title></path>`;
+    for (let w = 0; w < o.w; w++) bars += `<circle cx="${(x + bw / 2).toFixed(1)}" cy="${(yt - 5 - w * 8).toFixed(1)}" r="3.4" fill="#fff" stroke="${SURF}" stroke-width="2"/>`;
+  }));
+  return `${legendHTML(inns)}<svg class="chart" viewBox="0 0 320 152" role="img" aria-label="Runs per over (Manhattan)">${g}${bars}</svg><div class="cap">Runs per over · white dots are wickets</div>`;
+}
+export function wormSVG(m) {
+  const inns = chartInnings(m);
+  const data = inns.map(overSeries);
+  const n = Math.max(1, ...data.map((d) => d.length), m.cfg.overs < 1000 ? Math.min(m.cfg.overs, 50) : 1);
+  const cum = data.map((d) => { let c = 0; return [{ o: 0, c: 0, w: 0 }, ...d.map((o, i) => ({ o: i + 1, c: (c += o.runs), w: o.w }))]; });
+  const maxC = Math.max(10, ...cum.flat().map((p) => p.c), inns[1] && inns[1].target ? inns[1].target : 0);
+  const step = niceStep(maxC), top = Math.ceil(maxC / step) * step;
+  const X0 = 30, X1 = 262, Y0 = 136, Y1 = 12;
+  const x = (o) => X0 + ((X1 - X0) * o) / n, y = (v) => Y0 - ((Y0 - Y1) * v) / top;
+  let g = '';
+  for (let v = 0; v <= top; v += step) g += `<line x1="${X0}" x2="${X1}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}" stroke="#fff" stroke-opacity="${v ? 0.08 : 0.3}"/><text x="${X0 - 5}" y="${(y(v) + 3.5).toFixed(1)}" text-anchor="end" class="ax">${v}</text>`;
+  const lblEvery = n <= 10 ? 2 : n <= 20 ? 5 : 10;
+  for (let o = 0; o <= n; o += lblEvery) g += `<text x="${x(o).toFixed(1)}" y="${Y0 + 13}" text-anchor="middle" class="ax">${o}</text>`;
+  let lines = '', marks = '', labels = '';
+  cum.forEach((pts, k) => {
+    lines += `<polyline points="${pts.map((p) => `${x(p.o).toFixed(1)},${y(p.c).toFixed(1)}`).join(' ')}" fill="none" stroke="${SER[k]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    pts.forEach((p) => {
+      if (p.o > 0) marks += `<circle cx="${x(p.o).toFixed(1)}" cy="${y(p.c).toFixed(1)}" r="9" fill="transparent"><title>${esc(inns[k].bat.code)} after ${p.o} over${p.o === 1 ? '' : 's'}: ${p.c}</title></circle>`;
+      if (p.w) marks += `<circle cx="${x(p.o).toFixed(1)}" cy="${y(p.c).toFixed(1)}" r="4" fill="#fff" stroke="${SURF}" stroke-width="2"><title>${p.w} wicket${p.w > 1 ? 's' : ''} in over ${p.o}</title></circle>`;
+    });
+    const last = pts[pts.length - 1];
+    labels += `<text x="${(x(last.o) + 5).toFixed(1)}" y="${(y(last.c) + 4 + (k && cum[0] && Math.abs(y(cum[0][cum[0].length - 1].c) - y(last.c)) < 11 ? 11 : 0)).toFixed(1)}" class="lbl">${esc(inns[k].bat.code)} ${last.c}</text>`;
+  });
+  return `${legendHTML(inns)}<svg class="chart" viewBox="0 0 320 152" role="img" aria-label="Cumulative runs by over (worm)">${g}${lines}${marks}${labels}</svg><div class="cap">Total runs by over · white dots are wickets</div>`;
+}
+// tabbed chart panel: wagon wheel / Manhattan / worm
+export function chartPanel(m, inn, which = 'wagon') {
+  const tabs = [['wagon', 'Wagon wheel'], ['man', 'Manhattan'], ['worm', 'Worm']];
+  const body = which === 'man' ? manhattanSVG(m) : which === 'worm' ? wormSVG(m) : wagonSVG(inn);
+  return `<div class="charts"><div class="ctabs">${tabs.map(([k, l]) => `<button class="${k === which ? 'on' : ''}" data-act="chart" data-arg="${k}">${l}</button>`).join('')}</div><div class="cv">${body}</div></div>`;
+}
+
 // ---------------- HUD ----------------
 const TZONES = [['#e5484d', 12.5], ['#f5a524', 27.5], ['#7ee08a', 38.75], ['#21d07a', 61.25], ['#7ee08a', 72.5], ['#f5a524', 87.5], ['#e5484d', 100]];
 const TLABEL = { perfect: ['Perfect', '#21d07a'], good: ['Good', '#9be15d'], early: ['Early', '#ffd23f'], late: ['Late', '#ffd23f'], tooEarly: ['Too early', '#ff5d64'], tooLate: ['Too late', '#ff5d64'] };
@@ -129,7 +204,7 @@ export class Hud {
     this.ui = ui; this.g = game;
     const el = ui.hudEl;
     el.innerHTML = `
-      <div class="tl"><div class="bug live" data-act="card"></div><div class="ticker hide"></div></div>
+      <div class="tl"><div class="bug live" data-act="card"></div><div class="ticker hide"></div><div class="tut hide"></div></div>
       <div class="tr"><div class="trow"><div class="over"></div><button class="icon live" data-act="pause" aria-label="Pause">II</button></div>
         <div class="radar hide live" data-act="radar" aria-label="Field placements"></div><div class="speed hide"></div></div>
       <div class="lctrl"><div class="hint hide"></div><div class="lbtns"></div></div>
@@ -145,6 +220,7 @@ export class Hud {
     this.speedEl = this.q('.speed'); this.tickEl = this.q('.ticker'); this.hintEl = this.q('.hint'); this.lbtnEl = this.q('.lbtns');
     this.chipsEl = this.q('.chips'); this.meterEl = this.q('.meter'); this.ctrlEl = this.q('.ctrl'); this.tbarEl = this.q('.tbar');
     this.replayEl = this.q('.replay'); this.hawkEl = this.q('.hawk'); this.reviewEl = this.q('.review');
+    this.tutEl = this.q('.tut');
     this.isFocus = false; this.radarBig = false;
     ui.bind(el, {
       pause: () => game.pause(), card: () => game.showScorecard(), skipReplay: () => game.skipReplay(),
@@ -188,6 +264,12 @@ export class Hud {
   ticker(text) {
     this.tickEl.classList.remove('hide'); this.tickEl.textContent = text;
     clearTimeout(this._tt); this._tt = setTimeout(() => this.tickEl.classList.add('hide'), 5200);
+  }
+  tutorial(step, n, text, acts) {
+    if (step == null) { this.tutEl.classList.add('hide'); this.tutEl.innerHTML = ''; return; }
+    this.tutEl.classList.remove('hide');
+    this.tutEl.innerHTML = `<div class="tt"><b>Tutorial · ${step + 1}/${n}</b><button class="live" data-act="skipTut">Skip</button></div><p>${text}</p><div class="dots">${Array.from({ length: n }, (_, i) => `<i class="${i < step ? 'done' : i === step ? 'on' : ''}"></i>`).join('')}</div>`;
+    this.ui.bind(this.tutEl, acts);
   }
   hint(html) { if (!html) this.hintEl.classList.add('hide'); else { this.hintEl.classList.remove('hide'); this.hintEl.innerHTML = html; } }
   controls(html, acts) { this.ctrlEl.innerHTML = html; this.ui.bind(this.ctrlEl, acts); this.ctrlEl.querySelectorAll('button').forEach((b) => b.classList.add('live')); }

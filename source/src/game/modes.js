@@ -75,13 +75,14 @@ export function fixtureResult(m, codeA, codeB) {
   const r = m.result;
   const byCode = {};
   for (const inn of m.innings) {
+    if (inn.so) continue;
     const balls = inn.wkts >= 10 ? inn.overs * 6 : inn.balls;
     byCode[inn.bat.code] = { runs: inn.runs, balls, wkts: inn.wkts };
   }
   let winner = r.winner == null ? null : m.teams[r.winner].code;
   if (r.tie) winner = m.teams[r.superOver ?? (Math.random() < 0.5 ? 0 : 1)].code;
   const A = byCode[codeA] || { runs: 0, balls: 0, wkts: 0 }, B = byCode[codeB] || { runs: 0, balls: 0, wkts: 0 };
-  return { winner, text: r.text + (r.tie ? ` (${teamByCode(winner).name} win the Super Over)` : ''), sa: A.runs, ba: A.balls, wa: A.wkts, sb: B.runs, bb: B.balls, wb: B.wkts };
+  return { winner, text: r.text + (r.tie && !r.soPlayed ? ` (${teamByCode(winner).name} win the Super Over)` : ''), sa: A.runs, ba: A.balls, wa: A.wkts, sb: B.runs, bb: B.balls, wb: B.wkts };
 }
 
 export function nextUserFixture(wc) { return wc.fixtures.find((f) => !f.res && (f.a === wc.user || f.b === wc.user)); }

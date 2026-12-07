@@ -48,7 +48,7 @@ export class Match {
     if (over >= inn.overs - Math.max(1, Math.round(inn.overs * 0.2))) return 'death';
     return 'mid';
   }
-  isPowerplay(inn = this.inn) { return Math.floor(inn.balls / 6) < this.fmt.powerplay; }
+  isPowerplay(inn = this.inn) { return !inn.so && Math.floor(inn.balls / 6) < this.fmt.powerplay; }
   ballsLeft(inn = this.inn) { return inn.overs * 6 - inn.balls; }
   needed(inn = this.inn) { return inn.target != null ? inn.target - inn.runs : null; }
   crr(inn = this.inn) { return inn.balls ? (inn.runs * 6) / inn.balls : 0; }
@@ -147,7 +147,7 @@ export class Match {
       ev.wicket = { ...o.wicket, batterStats: { runs: ob.runs, balls: ob.balls } };
       if (this.cfg.nets) {
         ob.out = null; inn.wkts--; inn.netsOuts = (inn.netsOuts || 0) + 1;
-      } else if (inn.wkts < 10 && inn.nextIn < 11) {
+      } else if (inn.wkts < (inn.maxWkts ?? 10) && inn.nextIn < 11) {
         const ni = inn.nextIn++;
         inn.batters[ni].in = true; inn.batters[ni].order = ni + 1;
         if (o.wicket.kind === 'caught') {
@@ -181,14 +181,51 @@ export class Match {
     ev.freeHitNext = fh;
     // innings over?
     if (!this.cfg.nets) {
-      const allOut = inn.wkts >= 10;
+      const allOut = inn.wkts >= (inn.maxWkts ?? 10);
       if (allOut || inn.balls >= inn.overs * 6 || (inn.target != null && inn.runs >= inn.target)) {
         ev.inningsDone = true;
-        if (this.innings.length >= 2 || inn.target != null || this.cfg.challenge?.single) { this.finishMatch(); ev.matchDone = true; }
+        if (inn.so) {
+          if (inn.target != null) {
+            if (inn.runs >= inn.target) this.finishSuperOver(inn.batIdx);
+            else if (inn.runs < inn.target - 1) this.finishSuperOver(inn.bowlIdx);
+            else if (this.so >= 4) this.finishSuperOver(this.soBoundaryWinner());
+            else ev.soTie = true;
+            if (this.result) ev.matchDone = true;
+          }
+        } else if (this.innings.length >= 2 || inn.target != null || this.cfg.challenge?.single) {
+          const res = this.finishMatch();
+          if (res.tie && this.cfg.superOver && !this.cfg.challenge) { this.result = null; ev.superOver = true; }
+          else ev.matchDone = true;
+        }
       }
     }
     ev.total = total;
     return ev;
+  }
+
+  // ---------- Super Over (ICC style: one over, two wickets, repeat if tied) ----------
+  startSuperOver(batIdx, target = null) {
+    if (target == null) this.so = (this.so || 0) + 1;
+    const inn = this.startInnings(batIdx, { overs: 1, target });
+    const pow = (p) => (p.pow ?? p.bat) * 0.6 + p.bat * 0.4;
+    inn.batters = [...inn.batters].sort((a, b) => pow(b.p) - pow(a.p)).map((b) => ({ ...b, in: false, order: null, out: null }));
+    inn.batters[0].in = true; inn.batters[0].order = 1; inn.batters[1].in = true; inn.batters[1].order = 2;
+    inn.striker = 0; inn.nonStriker = 1; inn.nextIn = 2; inn.wkts = 0;
+    inn.maxWkts = 2; inn.so = this.so; inn.reviews = 1;
+    return inn;
+  }
+  soBoundaryWinner() {
+    const b = [0, 0];
+    for (const inn of this.innings) for (const x of inn.batters) b[inn.batIdx] += x.fours + x.sixes;
+    return b[0] === b[1] ? (Math.random() < 0.5 ? 0 : 1) : b[0] > b[1] ? 0 : 1;
+  }
+  finishSuperOver(w) {
+    const res = this.finishMatch();
+    res.winner = w; res.superOver = w; res.tie = true; res.soPlayed = true;
+    res.text = `Match tied · ${this.teams[w].name} won the Super Over${this.so > 1 ? ` (after ${this.so} Super Overs)` : ''}`;
+    res.motm = this.playerOfMatch(w);
+    this.result = res;
+    return res;
   }
 
   finishMatch() {
@@ -246,7 +283,7 @@ export class Match {
         fow: I.fow.map((f) => ({ ...f, p: id(f.p) })),
         catches: [...I.catches.entries()],
       })),
-      tossWinner: this.tossWinner, tossChoice: this.tossChoice,
+      tossWinner: this.tossWinner, tossChoice: this.tossChoice, so: this.so || 0,
     };
   }
   static fromSave(s, byCode, challengeById) {
@@ -272,12 +309,12 @@ export class Match {
       catches: new Map(I.catches || []),
     }));
     if (m.innings.some((I) => I.batters.some((b) => !b.p))) return null;
-    m.tossWinner = s.tossWinner ?? null; m.tossChoice = s.tossChoice ?? null;
+    m.tossWinner = s.tossWinner ?? null; m.tossChoice = s.tossChoice ?? null; m.so = s.so || 0;
     return m;
   }
   inningsOver(inn = this.inn) {
     if (this.cfg.nets) return false;
-    return inn.wkts >= 10 || inn.balls >= inn.overs * 6 || (inn.target != null && inn.runs >= inn.target);
+    return inn.wkts >= (inn.maxWkts ?? 10) || inn.balls >= inn.overs * 6 || (inn.target != null && inn.runs >= inn.target);
   }
 
   // AI aggression for the batting side (0..1)

@@ -9,6 +9,9 @@ A 3D cricket game that runs in the browser on phones, tablets and PCs. It works 
 - **Modes:** Quick Match (2/5/10/20 overs), World Cup (8 teams, groups, semi-finals, final), 8 Challenges, Nets and Watch AI.
 - **Presentation:** TV-style broadcast camera, replays, DRS ball-tracking for LBWs, day, sunset or floodlit night matches, crowd waves, commentary.
 - **Saves itself:** matches are saved after every ball, so you can close the game and resume later. World Cup progress, challenge stars and records are kept too.
+- **Tied games** go to a Super Over (one over, two wickets, repeated if still level).
+- **Match centre:** line-ups before the toss, and wagon wheel, Manhattan and worm charts at the innings break and full time.
+- **Tutorial and controllers:** a two-minute guided tutorial in the nets, Xbox/PlayStation-style controller support, and a timing offset (with auto-calibration) for screens or Bluetooth setups that feel laggy.
 
 All teams use country names with fictional players. No real players, licensed teams or logos are used.
 
@@ -45,6 +48,8 @@ Replace `index.html` with the new build, then change `VERSION` in `sw.js` (for e
 | Line and length | drag the cyan marker | mouse or arrow keys |
 | Bowl, then release | **BOWL**, then tap in the green | Space, Space |
 | Pause | ⏸ | Esc |
+
+**Controller:** left stick aims, A drive, X loft, B block, LT push, Y special shot, RB run, LB send back, RT or D-pad ↑ charge, View toggles special shots, Menu pauses. In menus the D-pad moves, A selects, B goes back.
 
 ## Privacy
 
