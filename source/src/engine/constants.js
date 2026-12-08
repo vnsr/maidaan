@@ -80,3 +80,11 @@ export const PITCHES = {
   dusty: { label: 'Dusty', swing: 0.8, seam: 0.8, turn: 1.6, bounce: 0.95, pace: 0.97 },
   flat: { label: 'Flat', swing: 0.8, seam: 0.7, turn: 0.75, bounce: 0.98, pace: 1.0 },
 };
+
+// Test matches: two innings each within a time budget. Totals are about 60% of real Tests (shorter innings),
+// so the follow-on margins are scaled down too. par = expected run rate, allOut = overs to bowl a side out.
+export const TEST_FORMATS = {
+  short: { key: 'short', label: 'Short', days: 2, perDay: 80, followOn: 75, par: 4.6, allOut: 38, big: 330 },
+  classic: { key: 'classic', label: 'Classic', days: 3, perDay: 80, followOn: 100, par: 4.6, allOut: 38, big: 330 },
+  full: { key: 'full', label: 'Full', days: 5, perDay: 90, followOn: 150, par: 4.6, allOut: 38, big: 360 },
+};

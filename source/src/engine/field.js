@@ -60,14 +60,14 @@ export function nearestPos(th, d) {
   }
   return best;
 }
-export const maxOutside = (powerplay) => (powerplay ? 2 : 5);
+export const maxOutside = (powerplay, test) => (test ? 9 : powerplay ? 2 : 5); // Tests: no circle restriction
 
-export function makeField(preset, pace, offSign, powerplay, custom) {
+export function makeField(preset, pace, offSign, powerplay, custom, test) {
   if (preset === 'custom' && custom && custom.length === 9) {
     return custom.map((p) => { const w = fromPolar(p.th, p.d, offSign); return { ...w, key: nearestPos(p.th, p.d), deep: !inCircle(w.x, w.z) }; })
       .map((p, i, arr) => p).filter(Boolean).reduce((acc, p) => {
         const out = acc.filter((q) => !inCircle(q.x, q.z)).length;
-        if (!inCircle(p.x, p.z) && out >= maxOutside(powerplay)) {
+        if (!inCircle(p.x, p.z) && out >= maxOutside(powerplay, test)) {
           const L = Math.hypot(p.x, p.z - S_STUMPS_Z), k = 24 / L;
           acc.push({ ...p, x: p.x * k, z: S_STUMPS_Z + (p.z - S_STUMPS_Z) * k, deep: false });
         } else acc.push(p);

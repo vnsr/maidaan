@@ -1,6 +1,6 @@
 // Maidaan service worker: offline play after the first visit.
 // Bump VERSION whenever you upload a new index.html so phones pick up the update.
-const VERSION = 'maidaan-v4';
+const VERSION = 'maidaan-v5';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {

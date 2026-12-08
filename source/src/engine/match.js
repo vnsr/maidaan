@@ -8,6 +8,8 @@ export class Match {
     this.cfg = cfg;
     this.teams = cfg.teams;
     this.fmt = FORMAT(cfg.overs);
+    // Test match: two innings each inside a time budget (days x overs per day); no powerplay or bowling limits
+    if (cfg.test) this.fmt = { ...this.fmt, powerplay: 0, maxBowlerOvers: 999, test: true };
     this.innings = [];
     this.result = null;
     this.tossWinner = null; this.tossChoice = null;
@@ -28,10 +30,15 @@ export class Match {
       striker: 0, nonStriker: 1, nextIn: 2,
       bowler: null, lastBowler: null,
       overHist: [], thisOver: [], fow: [], part: { runs: 0, balls: 0 },
-      freeHit: false, reviews: this.cfg.overs >= 10 ? 2 : 1, wagon: [],
+      freeHit: false, reviews: this.cfg.test ? 3 : this.cfg.overs >= 10 ? 2 : 1, wagon: [],
       target: opts.target ?? (prev && this.innings.length === 1 ? prev.runs + 1 : null),
       catches: new Map(), maidenRuns: 0,
     };
+    if (this.cfg.test) {
+      inn.target = opts.target ?? null;
+      inn.overs = opts.overs ?? Math.max(1, Math.floor(this.ballsLeftMatch() / 6));
+      inn.followOn = !!opts.followOn;
+    }
     // pre-dismissed batters for challenge scenarios
     for (let k = 0; k < inn.wkts; k++) { const b = inn.batters[k + 2]; if (b) b.out = { kind: 'earlier' }; }
     if (inn.wkts > 0) { inn.nextIn = 2 + inn.wkts; }
@@ -44,6 +51,7 @@ export class Match {
 
   phaseOf(inn = this.inn) {
     const over = Math.floor(inn.balls / 6);
+    if (this.cfg.test) return over < 10 ? 'pp' : 'mid'; // new ball, then the long middle
     if (over < this.fmt.powerplay) return 'pp';
     if (over >= inn.overs - Math.max(1, Math.round(inn.overs * 0.2))) return 'death';
     return 'mid';
@@ -85,6 +93,7 @@ export class Match {
       if (phase !== 'death' && bt.pace && p.bowl >= 84 && left <= 1 && oversLeft > 3) score -= 12;
       score += randn() * 4;
       if (this.favor && p.id === this.favor) score += 30; // career bowler gets his overs
+      if (this.cfg.test) score -= inn.overHist.slice(-10).filter((o) => o.bowler === p).length * 3.2; // spells, not marathons
       if (score > bs) { bs = score; best = p; }
     }
     return best;
@@ -98,6 +107,7 @@ export class Match {
   apply(o) {
     const inn = this.inn;
     const ev = { milestones: [], overDone: false, inningsDone: false, matchDone: false, wicket: null, freeHitNext: false };
+    const day0 = this.cfg.test ? this.testDay() : 0;
     const strikerIdx = inn.striker;
     const st = inn.batters[strikerIdx];
     const bs = this.bowlerStats(inn, inn.bowler);
@@ -130,7 +140,7 @@ export class Match {
     inn.thisOver.push({ code, runs: total, w: !!o.wicket, b: o.boundary });
     if (o.wagon && o.batRuns > 0) inn.wagon.push({ x: o.wagon.x, z: o.wagon.z, runs: o.batRuns, p: st.p.id });
     // free hit for next ball
-    const fh = o.noBall;
+    const fh = o.noBall && !this.cfg.test;
     // positions: who is at which end now
     const idxOf = (pl) => inn.batters.findIndex((b) => b.p === pl);
     let sIdx = idxOf(o.atS), nIdx = idxOf(o.atN);
@@ -181,7 +191,11 @@ export class Match {
     inn.freeHit = fh;
     ev.freeHitNext = fh;
     // innings over?
-    if (!this.cfg.nets) {
+    if (this.cfg.test) {
+      const allOut = inn.wkts >= 10, timeUp = inn.balls >= inn.overs * 6, chased = inn.target != null && inn.runs >= inn.target;
+      if (allOut || timeUp || chased) { ev.inningsDone = true; this.closeTestInnings(ev); }
+      if (!ev.matchDone && this.testDay() !== day0) ev.dayDone = day0;
+    } else if (!this.cfg.nets) {
       const allOut = inn.wkts >= (inn.maxWkts ?? 10);
       if (allOut || inn.balls >= inn.overs * 6 || (inn.target != null && inn.runs >= inn.target)) {
         ev.inningsDone = true;
@@ -230,6 +244,12 @@ export class Match {
   }
 
   finishMatch() {
+    if (this.cfg.test) {
+      const res = this.testResult() || { winner: null, draw: true, text: 'Match drawn' };
+      res.motm = this.playerOfMatch(res.winner);
+      this.result = res;
+      return res;
+    }
     const [i1, i2] = this.innings;
     let res;
     if (this.cfg.challenge?.single || !i2) {
@@ -315,11 +335,100 @@ export class Match {
   }
   inningsOver(inn = this.inn) {
     if (this.cfg.nets) return false;
+    if (this.cfg.test) return !!(inn.closed || inn.declared || inn.wkts >= 10 || inn.balls >= inn.overs * 6 || (inn.target != null && inn.runs >= inn.target));
     return inn.wkts >= (inn.maxWkts ?? 10) || inn.balls >= inn.overs * 6 || (inn.target != null && inn.runs >= inn.target);
   }
 
+  // ---------- Test matches ----------
+  testBalls() { return this.cfg.test.days * this.cfg.test.perDay * 6; }
+  // balls of match time used: a finished innings uses up the rest of its last over
+  usedBalls() { return this.innings.reduce((u, I) => u + (I.closed ? Math.ceil(I.balls / 6) * 6 : I.balls), 0); }
+  ballsLeftMatch() { return Math.max(0, this.testBalls() - this.usedBalls()); }
+  testDay() { return Math.min(this.cfg.test.days, Math.floor(this.usedBalls() / (this.cfg.test.perDay * 6)) + 1); }
+  ballsLeftToday() { const pd = this.cfg.test.perDay * 6, u = this.usedBalls(); return this.testDay() >= this.cfg.test.days && u >= this.testBalls() ? 0 : pd - (u % pd); }
+  agg(idx) { return this.innings.filter((I) => I.batIdx === idx && !I.so).reduce((a, I) => a + I.runs, 0); }
+  // runs the batting side leads by (negative = trails); null before the other side has batted
+  lead(inn = this.inn) { return this.innings.some((I) => I.batIdx !== inn.batIdx) ? this.agg(inn.batIdx) - this.agg(1 - inn.batIdx) : null; }
+  closeTestInnings(ev) {
+    const inn = this.inn;
+    inn.closed = true;
+    const r = this.testResult();
+    if (r) { r.motm = this.playerOfMatch(r.winner); this.result = r; ev.matchDone = true; } else ev.next = this.nextTestInnings();
+    return ev;
+  }
+  testResult() {
+    const I = this.innings, n = I.length, inn = I[n - 1];
+    if (!inn) return null;
+    const done = inn.wkts >= 10 || inn.declared, chased = inn.target != null && inn.runs >= inn.target;
+    const A = inn.batIdx, B = 1 - A, nm = (i) => this.teams[i].name, pl = (k, w) => `${k} ${w}${k === 1 ? '' : 's'}`;
+    if (n >= 4) {
+      if (chased) return { winner: A, by: 'wickets', margin: 10 - inn.wkts, text: `${nm(A)} won by ${pl(10 - inn.wkts, 'wicket')}` };
+      if (done) {
+        const short = inn.target - 1 - inn.runs;
+        return short <= 0 ? { winner: null, tie: true, text: 'Match tied' } : { winner: B, by: 'runs', margin: short, text: `${nm(B)} won by ${pl(short, 'run')}` };
+      }
+    }
+    if (n === 3 && done && this.agg(A) < this.agg(B)) {
+      const mg = this.agg(B) - this.agg(A);
+      return { winner: B, by: 'innings', margin: mg, text: `${nm(B)} won by an innings and ${pl(mg, 'run')}` };
+    }
+    if (inn.closed && this.ballsLeftMatch() <= 0) return { winner: null, draw: true, text: 'Match drawn' };
+    if (n >= 4 && inn.closed) return { winner: null, draw: true, text: 'Match drawn' };
+    return null;
+  }
+  // who bats next (and the follow-on option after the second innings)
+  nextTestInnings() {
+    const I = this.innings, n = I.length, last = I[n - 1];
+    if (n === 1) return { batIdx: 1 - last.batIdx };
+    if (n === 2) {
+      const lead = I[0].runs - last.runs;
+      return { batIdx: I[0].batIdx, followOnOption: lead >= this.cfg.test.followOn ? { by: I[0].batIdx, lead } : null };
+    }
+    const bat = 1 - last.batIdx;
+    return { batIdx: bat, target: this.agg(1 - bat) - this.agg(bat) + 1 };
+  }
+  startTestInnings(next, enforceFollowOn = false) {
+    const batIdx = enforceFollowOn ? 1 - next.batIdx : next.batIdx;
+    return this.startInnings(batIdx, { target: next.target ?? null, followOn: enforceFollowOn });
+  }
+  declare() {
+    const inn = this.inn;
+    if (!this.cfg.test || inn.closed || this.innings.length >= 4) return null;
+    inn.declared = true;
+    if (inn.thisOver.length) { inn.overHist.push({ bowler: inn.bowler, balls: inn.thisOver, runs: inn.thisOver.reduce((a, b) => a + b.runs, 0) }); inn.thisOver = []; inn.lastBowler = inn.bowler; inn.bowler = null; }
+    return this.closeTestInnings({ milestones: [], inningsDone: true, matchDone: false, declared: true });
+  }
+  // AI captain: declare to set a target (third innings) or after a huge first innings
+  aiShouldDeclare() {
+    const T = this.cfg.test, inn = this.inn, n = this.innings.length;
+    if (!T || inn.closed || n >= 4 || inn.wkts >= 9) return false;
+    const left = this.ballsLeftMatch() / 6, par = T.par || 4.6, allOut = T.allOut || 38;
+    if (n === 3 && !inn.followOn) {
+      const lead = this.lead(inn);
+      return lead > 0 && left >= allOut * 0.8 && lead >= left * par * 1.05;
+    }
+    if (n <= 2) return inn.runs >= T.big && left < this.testBalls() / 6 * 0.62 && (n === 1 || (this.lead(inn) || 0) > T.big * 0.4);
+    return false;
+  }
+  // AI captain: enforce the follow-on when there is time to bowl the other side out twice
+  aiEnforceFollowOn() { const T = this.cfg.test; return this.ballsLeftMatch() / 6 >= (T.allOut || 38) * 1.6; }
+
   // AI aggression for the batting side (0..1)
   aggression(inn = this.inn) {
+    if (this.cfg.test) {
+      const T = this.cfg.test, par = T.par || 4.6, left = this.ballsLeftMatch() / 6, n = this.innings.length;
+      let a = 0.22;
+      if (inn.target != null) {
+        const rrr = (inn.target - inn.runs) / Math.max(0.5, left);
+        a = rrr > par * 1.6 ? 0.1 : clamp(0.14 + (rrr - par * 0.5) / (par * 1.8), 0.12, 0.85);
+      } else if (n === 3) {
+        const lead = this.lead(inn) ?? 0;
+        if (inn.followOn || lead < 0) a = left < (T.allOut || 38) * 1.3 ? 0.12 : 0.2;
+        else a = 0.34 + clamp(lead / 400, 0, 0.25);
+      }
+      if (inn.wkts >= 8) a -= 0.05;
+      return clamp(a, 0.06, 0.9);
+    }
     const bl = this.ballsLeft(inn);
     const wl = 10 - inn.wkts;
     const phase = this.phaseOf(inn);

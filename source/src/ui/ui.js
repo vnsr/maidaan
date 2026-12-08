@@ -128,7 +128,10 @@ function niceStep(max, ticks = 4) {
   const raw = max / ticks, p = 10 ** Math.floor(Math.log10(raw || 1)), n = raw / p;
   return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p;
 }
-function chartInnings(m) { return m.innings.filter((i) => !i.so).slice(0, 2); }
+function chartInnings(m) {
+  const ins = m.innings.filter((i) => !i.so);
+  return m.cfg.test && ins.length > 2 ? ins.slice(2, 4) : ins.slice(0, 2); // Tests: second innings pair once it starts
+}
 function legendHTML(inns) {
   return `<div class="clg">${inns.map((inn, i) => `<span><i style="background:${SER[i]}"></i>${esc(inn.bat.code)} ${inn.runs}/${inn.wkts}</span>`).join('')}<span><i class="wk"></i>wicket</span></div>`;
 }
@@ -267,7 +270,16 @@ export class Hud {
     const bat = (b, on) => b ? `<span class="${on ? 'on' : ''}">${esc(surname(b.p.name))}</span><span class="r">${b.runs}${b.out ? '' : '*'} <small>(${b.balls})</small></span>` : '';
     const nets = m.cfg.nets;
     let need = '';
-    if (inn.target != null && !nets) {
+    if (m.cfg.test) {
+      const day = m.testDay(), lead = m.lead(inn);
+      if (inn.target != null) {
+        const nd = inn.target - inn.runs;
+        need = nd > 0 ? `<div class="need">Need <b>${nd}</b> to win<span>${fmtOvers(m.ballsLeftMatch())} ov left · day ${day}</span></div>` : `<div class="need">Target <b>${inn.target}</b> reached</div>`;
+      } else {
+        const lt = lead == null ? `Day <b>${day}</b>` : lead > 0 ? `Lead by <b>${lead}</b>` : lead < 0 ? `Trail by <b>${-lead}</b>` : '<b>Scores level</b>';
+        need = `<div class="need ${lead == null || lead >= 0 ? 'dim' : ''}">${lt}<span>${lead == null ? '' : `Day ${day} · `}${fmtOvers(m.ballsLeftToday())} ov left today</span></div>`;
+      }
+    } else if (inn.target != null && !nets) {
       const nd = inn.target - inn.runs, bl = m.ballsLeft(inn);
       need = nd > 0 ? `<div class="need">Need <b>${nd}</b> off <b>${bl}</b><span>RRR ${m.rrr(inn).toFixed(1)}</span></div>` : `<div class="need">Target <b>${inn.target}</b> reached</div>`;
     } else if (!nets && inn.balls >= 6) {

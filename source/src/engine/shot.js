@@ -319,7 +319,7 @@ function weightedPick(list) {
   return list[0][0];
 }
 
-export function aiChooseShot({ ballAt, del, front, bat, aggression, fielders, hitsStumps, freeHit }) {
+export function aiChooseShot({ ballAt, del, front, bat, aggression, fielders, hitsStumps, freeHit, test }) {
   const offSign = del.offSign;
   const skill = clamp(bat.bat / 100, 0.1, 0.99);
   const noise = 0.03 + 0.07 * (1 - skill);
@@ -327,7 +327,8 @@ export function aiChooseShot({ ballAt, del, front, bat, aggression, fielders, hi
   const h = ballAt.y + randn() * noise;
   const A = clamp(aggression + (freeHit ? 0.35 : 0), 0, 1);
   const spin = !del.pace;
-  if (!hitsStumps && offDist > 0.55 && chance(0.4 * (1 - A))) return null;
+  // Test batters leave more outside off stump
+  if (!hitsStumps && offDist > (test ? 0.4 : 0.55) && chance((test ? 0.7 : 0.4) * (1 - A))) return null;
   if (h > 1.65 && !hitsStumps && chance(0.5 * (1 - A))) return null;
   let theta;
   if (!front) theta = offDist > 0.22 ? rand(70, 110) : -rand(55, 100);
@@ -348,7 +349,7 @@ export function aiChooseShot({ ballAt, del, front, bat, aggression, fielders, hi
   // the occasional improvised shot from attacking batters
   const death = A > 0.7;
   const pSpecial = spin ? (front ? 0.03 + 0.06 * A : 0.006) : death ? (yorker ? 0.12 : front && h < 0.9 ? 0.04 : 0.02) * A : 0.008 * A;
-  if (!freeHit && chance(pSpecial * (0.6 + 0.6 * skill))) {
+  if (!freeHit && chance(pSpecial * (0.6 + 0.6 * skill) * (test ? 0.25 : 1))) {
     let sp;
     if (spin) sp = weightedPick([['slogSweep', 4], ['reverse', 3], ['paddle', 2], ['insideOut', 3]]);
     else sp = yorker ? weightedPick([['helicopter', 4], ['scoop', 2]]) : weightedPick([['scoop', 2], ['ramp', !front ? 3 : 1], ['helicopter', front ? 2 : 0.3], ['paddle', 1]]);
@@ -363,9 +364,9 @@ export function aiChooseShot({ ballAt, del, front, bat, aggression, fielders, hi
 }
 
 // AI timing error distribution
-export function aiTimingError({ bat, del, vsUser, difficulty }) {
+export function aiTimingError({ bat, del, vsUser, difficulty, care = 1 }) {
   const skill = clamp(bat.bat / 100, 0.1, 0.99);
-  let sigma = 0.045 + 0.075 * (1 - skill);
+  let sigma = (0.045 + 0.075 * (1 - skill)) * care; // care < 1: Test batters watching the ball
   let mean = -0.005;
   if (del.variation === 'slower') { mean -= 0.035 * (1.1 - skill); sigma *= 1.2; }
   if (del.variation === 'yorker') sigma *= 1.25;

@@ -1,5 +1,9 @@
 // Scene, lights, actors, ball, stumps, cameras, replays, hawk-eye.
 import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { Stadium } from './stadium.js';
 import { Human, blobMaterial } from './humans.js';
 import { S_STUMPS_Z, N_STUMPS_Z, STUMP_H, BALL_R, BOWL_TYPES } from '../engine/constants.js';
@@ -44,6 +48,7 @@ export class World {
     this.stumps = { S: this.makeStumps(S_STUMPS_Z), N: this.makeStumps(N_STUMPS_Z) };
     // ball
     const ballMat = new THREE.MeshStandardMaterial({ color: '#ffffff', emissive: '#ffffff', emissiveIntensity: 0.25, roughness: 0.4 });
+    this.ballMat = ballMat;
     this.ball = new THREE.Mesh(new THREE.SphereGeometry(BALL_R * 1.55, 14, 10), ballMat);
     this.ball.castShadow = true; scene.add(this.ball);
     this.ballShadow = new THREE.Mesh(new THREE.CircleGeometry(0.12, 12).rotateX(-Math.PI / 2), blobMaterial());
@@ -145,6 +150,11 @@ export class World {
     }
   }
 
+  // white ball for limited overs, red for Tests, pink for day-night Tests
+  setBallColor(kind) {
+    const c = { white: ['#ffffff', 0.25], red: ['#c0141c', 0.32], pink: ['#ff3d9a', 0.45] }[kind] || ['#ffffff', 0.25];
+    this.ballMat.color.set(c[0]); this.ballMat.emissive.set(c[0]); this.ballMat.emissiveIntensity = c[1];
+  }
   setTime(tod) {
     this.tod = tod;
     this.stadium.setTime(tod);
@@ -171,13 +181,27 @@ export class World {
   }
 
   applyQuality(q, dyn) {
-    this.q = q; this.dyn = !!dyn; this.prScale = 1; this.lowN = this.highN = 0;
+    this.q = q; this.dyn = !!dyn; this.prScale = 1; this.lowN = this.highN = 0; this.glowOff = false;
     this.basePR = Math.min(window.devicePixelRatio || 1, PR_CAP[q] || 1.5);
     this.renderer.setPixelRatio(this.basePR);
     this.setShadows(q !== 'low');
     this.resize();
   }
   setShadows(on) { this.renderer.shadowMap.enabled = on; this.sun.castShadow = on; }
+  // floodlight glow: a bloom pass for High quality at night only (the first thing dropped if frames slow down)
+  wantGlow() { return this.q === 'high' && this.tod === 'night' && !this.glowOff && this.renderer.capabilities.isWebGL2; }
+  ensureComposer() {
+    if (this.composer) return this.composer;
+    const r = this.renderer, sz = r.getSize(new THREE.Vector2());
+    const rt = new THREE.WebGLRenderTarget(sz.x * r.getPixelRatio(), sz.y * r.getPixelRatio(), { type: THREE.HalfFloatType, samples: 4 });
+    const c = (this.composer = new EffectComposer(r, rt));
+    c.addPass(new RenderPass(this.scene, this.camera));
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(sz.x, sz.y), 0.5, 0.55, 1.05);
+    c.addPass(this.bloom);
+    c.addPass(new OutputPass());
+    c.setPixelRatio(r.getPixelRatio()); c.setSize(sz.x, sz.y);
+    return c;
+  }
   // called once a second with the measured frame rate: trade resolution for smoothness when needed
   onFps(fps) {
     this.fps = fps;
@@ -186,7 +210,8 @@ export class World {
     const minS = Math.max(0.55, 0.8 / this.basePR);
     if (this.lowN >= 2) {
       this.lowN = 0;
-      if (this.prScale > minS + 0.01) { this.prScale = Math.max(minS, this.prScale - 0.15); this.renderer.setPixelRatio(this.basePR * this.prScale); this.resize(); }
+      if (this.wantGlow()) this.glowOff = true;
+      else if (this.prScale > minS + 0.01) { this.prScale = Math.max(minS, this.prScale - 0.15); this.renderer.setPixelRatio(this.basePR * this.prScale); this.resize(); }
       else if (this.renderer.shadowMap.enabled && fps < 38) this.setShadows(false);
     } else if (this.highN >= 8 && this.prScale < 1) {
       this.highN = 0; this.prScale = Math.min(1, this.prScale + 0.1); this.renderer.setPixelRatio(this.basePR * this.prScale); this.resize();
@@ -200,15 +225,20 @@ export class World {
     this.renderer.domElement.style.width = '100%'; this.renderer.domElement.style.height = '100%';
     this.camera.aspect = w / h; this.camera.updateProjectionMatrix();
     this.aspect = w / h;
+    if (this.composer) { this.composer.setPixelRatio(this.renderer.getPixelRatio()); this.composer.setSize(w, h); }
   }
 
-  setTeams(teams) {
+  // kit: coloured clothing, or Test whites with the team colour on caps, helmets and trim
+  setTeams(teams, opts = {}) {
     this.dynHold = performance.now() + 4000;
     for (const m of this.models.values()) { this.scene.remove(m.root); m.mesh.geometry.dispose(); m.mesh.skeleton.dispose(); }
     this.models.clear();
     for (const t of teams) {
       for (const p of t.players) {
-        const h = new Human({ shirt: t.c1, trouser: t.trouser, skin: p.skin, helmet: t.helmet, cap: t.c1, batSticker: t.c2, trim: t.c2, hair: '#17110d' });
+        const kit = opts.whites
+          ? { shirt: '#f3f0e6', trouser: '#ece7d8', skin: p.skin, helmet: t.helmet, cap: t.helmet, batSticker: t.c2, trim: t.c1, hair: '#17110d' }
+          : { shirt: t.c1, trouser: t.trouser, skin: p.skin, helmet: t.helmet, cap: t.c1, batSticker: t.c2, trim: t.c2, hair: '#17110d' };
+        const h = new Human(kit);
         h.root.visible = false; h.shadow.visible = false;
         this.scene.add(h.root);
         this.models.set(p.id, h);
@@ -451,7 +481,7 @@ export class World {
     this.sun.target.position.set(fx, 0, fz);
     const off = this.tod === 'sunset' ? new V3(-70, 22, -60) : this.tod === 'night' ? new V3(25, 70, 35) : new V3(40, 90, 55);
     this.sun.position.set(fx + off.x, off.y, fz + off.z);
-    this.renderer.render(this.scene, this.camera);
+    if (this.wantGlow()) this.ensureComposer().render(); else this.renderer.render(this.scene, this.camera);
   }
   updBlobs() {
     let n = 0;

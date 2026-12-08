@@ -52,7 +52,7 @@ export class Play {
     this.rel = rel;
     this.bodyX = rel.x * 2;
     // fielders
-    const pts = makeField(ctx.fieldPreset || 'balanced', bt.pace, this.offSign, ctx.powerplay, ctx.customField);
+    const pts = makeField(ctx.fieldPreset || 'balanced', bt.pace, this.offSign, ctx.powerplay, ctx.customField, ctx.test);
     const others = ctx.fieldingXI.filter((p) => p !== bw && p !== wk);
     this.fielders = [];
     const sx = -this.offSign * 0.35, sz = -9.35;
@@ -224,11 +224,11 @@ export class Play {
       const fpos = this.fielders.filter((f) => f.role === 'F').map((f) => ({ x: f.x, z: f.z }));
       const choice = aiChooseShot({
         ballAt: this.ballAtC, del: d, front: this.front, bat: ctx.striker, aggression: ctx.aggression ?? 0.5,
-        fielders: fpos, hitsStumps: this.hitsStumps, freeHit: ctx.freeHit,
+        fielders: fpos, hitsStumps: this.hitsStumps, freeHit: ctx.freeHit, test: !!ctx.test,
       });
       if (choice) {
         this.aiShot = choice;
-        this.aiInputT = this.tIdeal + aiTimingError({ bat: ctx.striker, del: d, vsUser: ctx.userBowls, difficulty: ctx.difficulty });
+        this.aiInputT = this.tIdeal + aiTimingError({ bat: ctx.striker, del: d, vsUser: ctx.userBowls, difficulty: ctx.difficulty, care: ctx.care || 1 });
       }
     }
     // keeper anticipates line

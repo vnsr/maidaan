@@ -6,7 +6,7 @@ import { Play } from '../engine/play.js';
 import { simulate } from '../engine/sim.js';
 import { aiFieldPreset, POS_LABEL, toPolar, nearestPos, maxOutside } from '../engine/field.js';
 import { DIFF, dirTheta, regionName, aiChooseShot, specialFor, SPECIALS } from '../engine/shot.js';
-import { BOWL_TYPES, PACE_VARIATIONS, spinVariations, PITCHES, S_STUMPS_Z, inCircle } from '../engine/constants.js';
+import { BOWL_TYPES, PACE_VARIATIONS, spinVariations, PITCHES, S_STUMPS_Z, inCircle, TEST_FORMATS } from '../engine/constants.js';
 import { lengthName } from '../engine/delivery.js';
 import { commentary, milestoneLine } from '../data/commentary.js';
 import { store } from '../core/store.js';
@@ -54,7 +54,7 @@ export class Game {
     this.input = new Input(this, world.renderer.domElement);
     this.pad = new Pad(this);
     this.ray = new THREE.Raycaster(); this.plane = new THREE.Plane(new V3(0, 1, 0), 0);
-    this.sel = { a: store.get('team', 0), b: 1, overs: settings.overs, diff: settings.difficulty, time: settings.time, pitch: settings.pitch };
+    this.sel = { a: store.get('team', 0), b: 1, overs: settings.overs, diff: settings.difficulty, time: settings.time, pitch: settings.pitch, fmt: 'limited', tlen: 'short' };
     if (this.sel.b === this.sel.a) this.sel.b = (this.sel.a + 1) % TEAMS.length;
     this.ballsSeen = 0;
     document.addEventListener('visibilitychange', () => { if (document.hidden && this.state === 'match' && !this.paused) this.pause(); });
@@ -296,7 +296,7 @@ export class Game {
       fielders, bat: { x: S ? S.x : 0, z: S ? S.z : -9.35 }, R, F, offSign: p.offSign,
       ball: withBall && b.mode !== 'held' ? { x: b.p.x, z: b.p.z } : withBall && b.holder ? { x: b.holder.x, z: b.holder.z } : null,
       special: this.userBats() && this.specialOn && p.phase !== 'live', spin: !p.pace,
-      editable: !!this.editingField && p.phase === 'ready', maxOut: maxOutside(this.match.isPowerplay()),
+      editable: !!this.editingField && p.phase === 'ready', maxOut: maxOutside(this.match.isPowerplay(), !!this.match.cfg.test),
     });
   }
 
@@ -315,7 +315,13 @@ export class Game {
   savedSummary(s) {
     const c = s.m.cfg, inn = s.m.innings[s.m.innings.length - 1];
     if (!inn) return `${c.teams[0]} v ${c.teams[1]}`;
-    return `${c.teams[inn.batIdx]} ${inn.runs}/${inn.wkts} (${fmtOvers(inn.balls)} ov) v ${c.teams[1 - inn.batIdx]}`;
+    return `${c.test ? 'Test · ' : ''}${c.teams[inn.batIdx]} ${inn.runs}/${inn.wkts} (${fmtOvers(inn.balls)} ov) v ${c.teams[1 - inn.batIdx]}`;
+  }
+  // kit and ball for the format: whites and a red ball (pink under lights) in Tests
+  applyKit(cfg) {
+    this.w.setTeams(cfg.teams, { whites: !!cfg.test });
+    this.w.setTime(cfg.time || 'day');
+    this.w.setBallColor(cfg.test ? (cfg.time === 'night' ? 'pink' : 'red') : 'white');
   }
   resumeMatch() {
     const s = this.savedMatch();
@@ -328,15 +334,17 @@ export class Game {
     const cfg = m.cfg;
     m.favor = cfg.career || null;
     this.fast = false; this.fieldPreset = 'auto';
-    this.w.setTeams(cfg.teams);
-    this.w.setTime(cfg.time || 'day');
+    this.applyKit(cfg);
     this.ui.clear(); this.ui.closeModal();
     this.hud.show(true); this.hud.update(m);
     this.state = 'pre'; this.play.phase = 'idle';
     this.w.setCam('broadcast', { cut: true });
     this.ui.toast('Match resumed', 1400);
     const inn = m.inn;
-    if (m.inningsOver(inn)) {
+    if (cfg.test) {
+      if (m.result) return this.endMatch();
+      if (m.inningsOver(inn)) { if (!inn.closed) m.closeTestInnings({}); return m.result ? this.endMatch() : this.inningsBreak(); }
+    } else if (m.inningsOver(inn)) {
       if (inn.so) return inn.target == null ? this.inningsBreak() : this.superOverIntro(true);
       if (m.innings.length >= 2 || inn.target != null || (cfg.challenge && cfg.challenge.single)) {
         const res = m.finishMatch();
@@ -345,7 +353,7 @@ export class Game {
       }
       return this.inningsBreak();
     }
-    this.w.stadium.drawScreen({ title: `${inn.bat.code} ${inn.runs}/${inn.wkts}`, line1: inn.target ? `Target ${inn.target}` : `${cfg.overs} overs`, line2: inn.bowl.name });
+    this.w.stadium.drawScreen({ title: `${inn.bat.code} ${inn.runs}/${inn.wkts}`, line1: cfg.test ? `Day ${m.testDay()}` : inn.target ? `Target ${inn.target}` : `${cfg.overs} overs`, line2: inn.bowl.name });
     this.beginOver();
   }
 
@@ -372,7 +380,7 @@ export class Game {
       ${document.fullscreenEnabled && !matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches ? '<button class="btn live" data-act="fs" style="margin-top:12px;min-height:40px;font-size:16px">⛶ Full screen</button>' : ''}</div>
       <div class="tiles">
         ${sv ? `<button class="tile big resume live" data-act="resume"><b>Resume match</b><span>${esc(this.savedSummary(sv))}${ago ? ` · saved ${esc(ago)}` : ''}</span></button>` : ''}
-        <button class="tile ${sv ? '' : 'big'} live" data-act="quick" ${sv ? 'style="--c:#ffd23f"' : ''}><b>Play match</b><span>${sv ? 'Starts fresh; replaces the saved match' : 'Pick two nations, toss, bat &amp; bowl'}</span></button>
+        <button class="tile ${sv ? '' : 'big'} live" data-act="quick" ${sv ? 'style="--c:#ffd23f"' : ''}><b>Play match</b><span>${sv ? 'Starts fresh; replaces the saved match' : 'Limited overs or a Test · pick two nations'}</span></button>
         <button class="tile live" data-act="wc" style="--c:#ffd23f"><b>World Cup</b><span>${wc && wc.stage !== 'done' ? 'Continue tournament' : '8 nations, groups to final'}</span></button>
         <button class="tile live" data-act="league" style="--c:#ff8a3d"><b>League</b><span>${lg ? (lg.stage === 'done' ? `Season ${lg.season} finished` : `Season ${lg.season}${lg.career ? ' · career' : ''} · continue`) : loadAuction() ? 'Auction in progress' : 'Auction, season &amp; career'}</span></button>
         <button class="tile live" data-act="chal" style="--c:#ff4b55"><b>Challenges</b><span>${stars}/${CHALLENGES.length * 3} stars</span></button>
@@ -395,15 +403,20 @@ export class Game {
       const A = TEAMS[S.a], B = TEAMS[S.b];
       const title = kind === 'nets' ? 'Nets session' : kind === 'watch' ? 'Watch AI vs AI' : kind === 'wc' ? 'World Cup — pick your nation' : kind === '2p' ? '2 players, one screen' : 'Play match';
       const one = kind === 'wc' || kind === 'nets';
+      const canTest = kind === 'quick' || kind === 'watch' || kind === '2p';
+      const test = canTest && S.fmt === 'test';
+      const TF = TEST_FORMATS[S.tlen] || TEST_FORMATS.short;
       const optHtml = `<div class="opts">
-        ${kind !== 'nets' ? `<div class="opt"><label>Overs</label>${seg('overs', [[2, '2'], [5, '5'], [10, '10'], [20, '20']], S.overs)}</div>` : ''}
+        ${canTest ? `<div class="opt"><label>Format</label>${seg('fmt', [['limited', 'Limited overs'], ['test', 'Test match']], S.fmt)}</div>` : ''}
+        ${test ? `<div class="opt"><label>Test length</label>${seg('tlen', Object.values(TEST_FORMATS).map((f) => [f.key, `${f.days} days`]), S.tlen)}</div>` : ''}
+        ${kind !== 'nets' && !test ? `<div class="opt"><label>Overs</label>${seg('overs', [[2, '2'], [5, '5'], [10, '10'], [20, '20']], S.overs)}</div>` : ''}
         ${kind !== 'watch' ? `<div class="opt"><label>Difficulty</label>${seg('diff', [['easy', 'Easy'], ['pro', 'Pro'], ['legend', 'Legend']], S.diff)}</div>` : ''}
         ${kind === 'nets' ? `<div class="opt"><label>Bowling</label>${seg('nb', [['pace', 'Pace'], ['spin', 'Spin'], ['mix', 'Mixed']], S.nb || 'pace')}</div>` : ''}
         <div class="opt"><label>Time</label>${seg('time', [['day', 'Day'], ['sunset', 'Sunset'], ['night', 'Night']], S.time)}</div>
         ${kind !== 'wc' ? `<div class="opt"><label>Pitch</label>${seg('pitch', Object.entries(PITCHES).map(([k, v]) => [k, v.label]), S.pitch)}</div>` : ''}
       </div>`;
       this.ui.show(`<div class="scr-h"><button class="back live" data-act="back" aria-label="Back">‹</button><h2>${esc(title)}</h2></div>
-        <div class="scr-b"><div class="vs" style="${one ? 'grid-template-columns:minmax(0,1fr)' : ''}">${teamCard(A, kind === 'watch' ? 'Team 1' : kind === '2p' ? 'Player 1' : 'Your team', 'a')}${one ? '' : `<i>vs</i>${teamCard(B, kind === 'watch' ? 'Team 2' : kind === '2p' ? 'Player 2' : 'Opponent', 'b')}`}</div>${optHtml}${kind === '2p' ? '<p style="color:var(--muted);margin-top:12px">Share one screen: the bowler sets up the ball and releases it, then the batter plays the shot. On a computer one player can use the keyboard and the other the mouse or a controller.</p>' : ''}</div>
+        <div class="scr-b"><div class="vs" style="${one ? 'grid-template-columns:minmax(0,1fr)' : ''}">${teamCard(A, kind === 'watch' ? 'Team 1' : kind === '2p' ? 'Player 1' : 'Your team', 'a')}${one ? '' : `<i>vs</i>${teamCard(B, kind === 'watch' ? 'Team 2' : kind === '2p' ? 'Player 2' : 'Opponent', 'b')}`}</div>${optHtml}${test ? `<p class="note">${TF.days} days of ${TF.perDay} overs. Two innings each: bowl the other side out twice to win, or it's a draw when time runs out. Follow-on at ${TF.followOn}. Declare from the pause menu. Red ball and whites (pink ball at night).</p>` : ''}${kind === '2p' ? '<p style="color:var(--muted);margin-top:12px">Share one screen: the bowler sets up the ball and releases it, then the batter plays the shot. On a computer one player can use the keyboard and the other the mouse or a controller.</p>' : ''}</div>
         <div class="scr-f"><button class="btn pri live" data-act="go">${kind === 'wc' ? 'Start tournament' : kind === 'nets' ? 'Start nets' : 'Play'}</button></div>`, {
         back: () => (kind === 'wc' ? this.worldCupHub() : this.home()),
         team: (arg) => {
@@ -420,7 +433,8 @@ export class Game {
           this.s.overs = S.overs; this.s.difficulty = S.diff; this.s.time = S.time; this.s.pitch = S.pitch; this.saveSettings();
           if (kind === 'wc') { const wc = newWorldCup(TEAMS[S.a].code, S.overs); this.s.wcDiff = S.diff; this.saveSettings(); this.worldCupHub(); return; }
           if (kind === 'nets') return this.startNets();
-          this.startMatch({ teams: [TEAMS[S.a], TEAMS[S.b]], overs: S.overs, userTeam: kind === 'watch' ? null : 0, difficulty: S.diff, pitch: S.pitch, time: S.time, mode: kind, superOver: true, twoPlayer: kind === '2p' });
+          const tf = canTest && S.fmt === 'test' ? { ...(TEST_FORMATS[S.tlen] || TEST_FORMATS.short) } : null;
+          this.startMatch({ teams: [TEAMS[S.a], TEAMS[S.b]], overs: tf ? 9999 : S.overs, userTeam: kind === 'watch' ? null : 0, difficulty: S.diff, pitch: S.pitch, time: S.time, mode: kind, superOver: !tf, twoPlayer: kind === '2p', test: tf });
         },
       }, 'solid');
     };
@@ -504,6 +518,9 @@ export class Game {
         <section><h4>Fielding side</h4><ul><li>Tap <b>Field</b> to cycle presets: auto, attack, balanced, defend and <b>custom</b>. Custom opens the field map: drag fielders where you want them, then tap <b>Done</b>. Your layouts for pace and spin are remembered.</li>
           <li>Only five fielders may stand outside the circle (two in the powerplay); gold dots are outside.</li>
           <li>When the batters run, tap <b>Keeper</b> or <b>Bowler</b> to choose which end the throw goes to.</li></ul></section>
+        <section><h4>Test matches</h4><ul><li>In <b>Play match</b>, set Format to <b>Test match</b> and pick 2, 3 or 5 days. Each side bats twice; bowl the other side out twice to win, or the match is drawn when time runs out.</li>
+          <li>Trail by more than the follow-on mark after the first innings and the leading side can make you bat again straight away.</li>
+          <li>Pause to <b>declare</b>, or to simulate to stumps. Leave balls outside off stump and the bowlers have to come to you. Red ball and whites by day, pink ball under lights.</li></ul></section>
         <section><h4>League &amp; career</h4><ul><li><b>Manager:</b> bid for players in the auction (100 cr for 12 players; you need a keeper and five bowlers), then captain every match of a 7-game season. The top four reach the semi-finals.</li>
           <li><b>Career:</b> create a rookie and sign for a club. You play only your own balls, batting and bowling; the rest is simulated. Runs, wickets and wins earn XP, and each level raises your ratings. Seasons carry on.</li></ul></section>
         <section><h4>2 players</h4><ul><li>One screen, two players: the bowler sets up and releases the ball, then hands over to the batter for the shot.</li>
@@ -519,9 +536,8 @@ export class Game {
     this.match = new Match(cfg);
     this.match.favor = cfg.career || null;
     this.fast = false; this.fieldPreset = 'auto'; this.specialOn = false;
-    this.w.setTeams(cfg.teams);
-    this.w.setTime(cfg.time || 'day');
-    this.w.stadium.drawScreen({ title: `${cfg.teams[0].code} v ${cfg.teams[1].code}`, line1: cfg.mode === 'wc' ? 'World Cup' : cfg.mode === 'challenge' ? 'Challenge' : `${cfg.overs}-over match`, line2: 'Maidaan' });
+    this.applyKit(cfg);
+    this.w.stadium.drawScreen({ title: `${cfg.teams[0].code} v ${cfg.teams[1].code}`, line1: cfg.test ? `${cfg.test.days}-day Test` : cfg.mode === 'wc' ? 'World Cup' : cfg.mode === 'challenge' ? 'Challenge' : `${cfg.overs}-over match`, line2: 'Maidaan' });
     this.ui.clear(); this.ui.closeModal();
     this.hud.show(false);
     this.state = 'pre';
@@ -599,8 +615,9 @@ export class Game {
     this.hud.update(m);
     const inn = m.inn;
     if (m.cfg.twoPlayer) this.ui.toast(`${this.pName(inn.batIdx)} (${inn.bat.code}) bats · ${this.pName(inn.bowlIdx)} (${inn.bowl.code}) bowls${inn.target != null ? ` · target ${inn.target}` : ''}`, 2800);
-    else if (inn.target != null && !m.cfg.challenge) this.ui.toast(`${inn.bat.name} need ${inn.target} to win${inn.so ? ' (Super Over)' : ''}`, 2400);
-    this.w.stadium.drawScreen({ title: `${inn.bat.code} ${inn.runs}/${inn.wkts}`, line1: inn.so ? 'SUPER OVER' : inn.target ? `Target ${inn.target}` : `${m.cfg.overs} overs`, line2: inn.bowl.name });
+    else if (inn.target != null && !m.cfg.challenge && !m.cfg.test) this.ui.toast(`${inn.bat.name} need ${inn.target} to win${inn.so ? ' (Super Over)' : ''}`, 2400);
+    if (m.cfg.test && !m.cfg.twoPlayer) this.ui.toast(`Day ${m.testDay()} · ${inn.bat.name} ${['1st', '2nd', '3rd', '4th'][m.innings.length - 1]} innings${inn.followOn ? ' (follow-on)' : ''}${inn.target != null ? ` · need ${inn.target} to win` : ''}`, 2600);
+    this.w.stadium.drawScreen({ title: `${inn.bat.code} ${inn.runs}/${inn.wkts}`, line1: inn.so ? 'SUPER OVER' : m.cfg.test ? `Day ${m.testDay()}` : inn.target ? `Target ${inn.target}` : `${m.cfg.overs} overs`, line2: inn.bowl.name });
     this.beginOver();
   }
 
@@ -635,9 +652,9 @@ export class Game {
       const ov = m.oversBowled(inn, p);
       const ok = p !== inn.lastBowler && ov < max;
       const bt = BOWL_TYPES[p.bowlType];
-      return `<button class="li ${p === sugg ? 'on' : ''}" data-act="pick" data-arg="${p.id}" ${ok ? '' : 'disabled'}><div><b>${esc(p.name)}</b><br><span>${esc(bt.label)} · rating ${p.bowl}</span></div><div class="r">${s ? `${s.wkts}-${s.runs}` : '0-0'}<br><span>${fmtOvers(s ? s.balls : 0)}/${max} ov</span></div></button>`;
+      return `<button class="li ${p === sugg ? 'on' : ''}" data-act="pick" data-arg="${p.id}" ${ok ? '' : 'disabled'}><div><b>${esc(p.name)}</b><br><span>${esc(bt.label)} · rating ${p.bowl}</span></div><div class="r">${s ? `${s.wkts}-${s.runs}` : '0-0'}<br><span>${fmtOvers(s ? s.balls : 0)}${max < 999 ? `/${max}` : ''} ov</span></div></button>`;
     }).join('');
-    this.ui.modal(`<h3>Choose your bowler</h3><div class="cb"><p>Over ${Math.floor(inn.balls / 6) + 1} of ${inn.overs}. The suggested bowler is highlighted.</p><div class="list">${items}</div></div>`, {
+    this.ui.modal(`<h3>Choose your bowler</h3><div class="cb"><p>${m.cfg.test ? `Over ${Math.floor(inn.balls / 6) + 1} · day ${m.testDay()}. Rest bowlers between spells.` : `Over ${Math.floor(inn.balls / 6) + 1} of ${inn.overs}.`} The suggested bowler is highlighted.</p><div class="list">${items}</div></div>`, {
       pick: (id) => {
         const p = list.find((x) => x.id === id);
         if (!p) return;
@@ -662,7 +679,7 @@ export class Game {
       userBats, userBowls, autoRun: !userBats || this.s.autoRun, difficulty: diff, pitch: m.cfg.pitch || 'balanced',
       powerplay: m.isPowerplay(), phase, fieldPreset: preset, freeHit: inn.freeHit, aggression: m.aggression(),
       runAggression: userBats ? 0.5 : clamp(m.aggression(), 0.2, 0.9), readyDelay: userBats ? 1.0 : m.cfg.userTeam == null ? 0.7 : 0.9,
-      lastVariation: this.lastVar,
+      lastVariation: this.lastVar, test: !!m.cfg.test, care: m.cfg.test ? 0.7 : 1,
       customField: userBowls && this.fieldPreset === 'custom' ? (store.get('customField', {})[bt.pace ? 'pace' : 'spin'] || null) : null,
       catchBias: m.cfg.twoPlayer ? 0 : userBats ? ({ easy: -0.1, pro: -0.02, legend: 0.02 })[diff] : userBowls ? ({ easy: 0.06, pro: 0.02, legend: 0 })[diff] : 0,
     };
@@ -778,7 +795,7 @@ export class Game {
     if (Math.abs(x) < 2.2 && Math.abs(z) < 12.5) x = (x < 0 ? -1 : 1) * 2.2;
     const out = !inCircle(x, z);
     const others = p.fielders.filter((o) => o.role === 'F' && o !== f && !inCircle(o.x, o.z)).length;
-    const lim = maxOutside(this.match.isPowerplay());
+    const lim = maxOutside(this.match.isPowerplay(), !!this.match.cfg.test);
     if (out && others >= lim) { if (final) this.ui.toast(`Only ${lim} fielders allowed outside the circle${lim === 2 ? ' in the powerplay' : ''}`, 1600); return; }
     p.moveFielder(f, x, z);
     const pol = toPolar(x, z, p.offSign);
@@ -1007,6 +1024,30 @@ export class Game {
     if (ev.superOver) return this.superOverIntro(false);
     if (ev.soTie) return this.superOverIntro(true);
     if (ev.inningsDone) return this.inningsBreak();
+    if (m.cfg.test) {
+      if (ev.dayDone) {
+        this.ui.banner('Stumps', `Day ${ev.dayDone} · ${inn.bat.code} ${inn.runs}/${inn.wkts}`, 'linear-gradient(90deg, transparent, rgba(120,84,30,.95) 15%, rgba(120,84,30,.95) 85%, transparent)');
+        this.w.stadium.drawScreen({ title: 'STUMPS', line1: `Day ${ev.dayDone}`, line2: `${inn.bat.code} ${inn.runs}/${inn.wkts}` });
+        await this.wait(2.4);
+        if (id !== this.flow) return;
+        this.ui.toast(`Day ${m.testDay()} · ${fmtOvers(m.ballsLeftToday())} overs today`, 1800);
+      }
+      const aiBats = userSide == null || (inn.batIdx !== userSide && !m.cfg.twoPlayer);
+      if (ev.overDone && aiBats && m.aiShouldDeclare()) {
+        const dev = m.declare();
+        this.hud.update(m);
+        this.ui.banner('Declared', `${inn.bat.name} ${inn.runs}/${inn.wkts}d`, 'linear-gradient(90deg, transparent, rgba(0,105,92,.95) 15%, rgba(0,105,92,.95) 85%, transparent)');
+        await this.wait(2.4);
+        if (id !== this.flow) return;
+        if (dev.matchDone) { this.clearSave(); return this.endMatch(); }
+        return this.inningsBreak();
+      }
+      const lead = m.lead(inn), left = m.ballsLeftMatch() / 6;
+      if (ev.overDone && !aiBats && m.innings.length === 3 && !inn.followOn && !inn.declHint && lead > 0 && lead >= left * m.cfg.test.par * 0.9) {
+        inn.declHint = true;
+        this.ui.toast(`Lead ${lead} with ${Math.floor(left)} overs left: you can declare from the pause menu`, 3200);
+      }
+    }
     if (ev.overDone) {
       const last = inn.overHist[inn.overHist.length - 1];
       if (!nets) this.ui.toast(`End of over ${inn.balls / 6}: ${last.runs} run${last.runs === 1 ? '' : 's'} · ${inn.bat.code} ${inn.runs}/${inn.wkts}`, 1800);
@@ -1159,6 +1200,7 @@ export class Game {
   }
 
   inningsBreak() {
+    if (this.match.cfg.test) return this.testBreak();
     const m = this.match;
     const i1 = m.innings[0];
     this.state = 'break';
@@ -1190,6 +1232,51 @@ export class Game {
     });
   }
 
+  // Test match: between innings (follow-on choice, targets, time left)
+  testBreak() {
+    const m = this.match, I = m.innings, n = I.length, last = I[n - 1], T = m.cfg.test;
+    this.state = 'break';
+    this.breakFn = () => this.inningsBreak();
+    this.saveMatch();
+    const nx = m.nextTestInnings();
+    const U = m.cfg.userTeam, twoP = m.cfg.twoPlayer;
+    const ord = ['1st', '2nd', '3rd', '4th'];
+    const nm = (i) => esc(m.teams[i].name);
+    const cards = I.map((inn, k) => `<div class="mini"><b>${esc(inn.bat.code)} ${inn.runs}${inn.wkts >= 10 ? '' : `/${inn.wkts}${inn.declared ? 'd' : ''}`}</b><span>${ord[k]} innings · ${fmtOvers(inn.balls)} ov${inn.followOn ? ' · follow-on' : ''}</span></div>`).join('');
+    let status = '', choice = null;
+    if (n === 1) status = `${nm(nx.batIdx)} reply to ${last.runs}${last.wkts >= 10 ? '' : `/${last.wkts}d`}.`;
+    else if (n === 2) {
+      const ld = I[0].batIdx, lead = I[0].runs - last.runs;
+      status = lead > 0 ? `${nm(ld)} lead by <b>${lead}</b> on first innings.` : lead < 0 ? `${nm(1 - ld)} lead by <b>${-lead}</b> on first innings.` : 'First-innings scores are level.';
+      if (nx.followOnOption) {
+        if (twoP || (U != null && ld === U)) choice = ld;
+        else {
+          if (m.foDecision == null) m.foDecision = m.aiEnforceFollowOn();
+          status += m.foDecision ? ` They enforce the follow-on: ${nm(1 - ld)} bat again.` : ' They choose to bat again.';
+        }
+      }
+    } else status = `${nm(nx.batIdx)} need <b>${nx.target}</b> to win.`;
+    const enforce = choice == null && !!(nx.followOnOption && m.foDecision);
+    const nextBat = enforce ? 1 - nx.batIdx : nx.batIdx;
+    const userNext = U != null && !twoP ? (nextBat === U ? 'bat' : 'bowl') : null;
+    const go = (fo) => { if (this.ui.modalOpen) this.ui.closeModal(); m.startTestInnings(nx, fo); this.inningsStarted(); };
+    const btns = choice != null
+      ? `<button class="btn" data-act="go" data-arg="bat">Bat again</button><button class="btn pri" data-act="go" data-arg="fo">Enforce follow-on</button>`
+      : `<button class="btn pri" data-act="go">${userNext === 'bat' ? (n === 3 ? 'Start the chase' : 'Bat') : userNext === 'bowl' ? 'Bowl' : 'Continue'}</button>`;
+    this.ui.modal(`<h3>${n === 1 ? 'End of the 1st innings' : n === 2 ? 'End of the first innings' : n === 3 ? 'Final innings' : 'Innings break'}</h3><div class="cb">
+      <div class="inn2">${cards}</div>
+      <p style="font-size:20px;color:#fff;margin-top:12px">${status}</p>
+      ${choice != null ? `<p>${nm(choice)} lead by ${nx.followOnOption.lead}, past the follow-on mark of ${T.followOn}. Make them bat again straight away, or bat yourselves and set a target?</p>` : ''}
+      <p>Day ${m.testDay()} of ${T.days} · ${Math.floor(m.ballsLeftMatch() / 6)} overs left in the match</p>
+      ${chartPanel(m, last, this.chartTab || 'wagon')}</div>
+      <div class="cf"><button class="btn" data-act="card">Scorecard</button>${btns}</div>`, {
+      card: () => this.showScorecard(true),
+      chart: (k) => { this.chartTab = k; this.au.click(); this.testBreak(); },
+      go: (arg) => go(choice != null ? arg === 'fo' : enforce),
+    }, true);
+    if (U == null) { const id = this.flow; this.wait(3, false).then(() => { if (id === this.flow && this.state === 'break' && this.ui.modalOpen) go(enforce); }); }
+  }
+
   endMatch() {
     const m = this.match;
     this.state = 'result';
@@ -1218,13 +1305,13 @@ export class Game {
     if (ch) starsHtml = `<div class="stars" style="font-size:42px;text-align:center">${'★'.repeat(starsN)}<i>${'★'.repeat(3 - starsN)}</i></div><p style="text-align:center">${esc(ch.goal)}</p>`;
     const wcBtn = m.cfg.mode === 'wc' || m.cfg.mode === 'league' ? '<button class="btn pri" data-act="wc">Continue</button>' : '';
     const title = ch ? (ch.stars(this.challengeResult(m, ch)) > 0 ? 'Challenge complete' : 'Challenge failed')
-      : res.soPlayed ? `${m.teams[res.winner].name} win` : res.tie ? 'Match tied' : res.winner == null ? 'No result' : `${m.teams[res.winner].name} win`;
+      : res.soPlayed ? `${m.teams[res.winner].name} win` : res.tie ? 'Match tied' : res.draw ? 'Match drawn' : res.winner == null ? 'No result' : `${m.teams[res.winner].name} win`;
     const motm = res.motm;
-    const innHtml = m.innings.map((inn) => `<div class="mini"><b>${inn.so ? '<small style="color:var(--gold)">SUPER OVER</small> ' : ''}${esc(inn.bat.code)} ${inn.runs}/${inn.wkts}</b><span>${fmtOvers(inn.balls)} ov</span></div>`).join('');
+    const innHtml = m.innings.map((inn, k) => `<div class="mini"><b>${inn.so ? '<small style="color:var(--gold)">SUPER OVER</small> ' : ''}${esc(inn.bat.code)} ${inn.runs}/${inn.wkts}${inn.declared ? 'd' : ''}</b><span>${m.cfg.test ? `${['1st', '2nd', '3rd', '4th'][k]} inns · ` : ''}${fmtOvers(inn.balls)} ov${inn.followOn ? ' · follow-on' : ''}</span></div>`).join('');
     const userInn = m.innings.find((i) => i.batIdx === (userIdx ?? 0)) || m.innings[0];
     this.ui.modal(`<h3>${esc(title)}</h3><div class="cb">
       ${starsHtml}
-      <div class="result-big" style="font-size:22px;color:var(--muted)">${esc(res.text || '')}</div>
+      ${res.text && res.text.toLowerCase() !== String(title).toLowerCase() ? `<div class="result-big" style="font-size:22px;color:var(--muted)">${esc(res.text)}</div>` : ''}
       <div class="inn2">${innHtml}</div>
       ${motm && !ch ? `<div class="motm"><div><span>Player of the match</span><b>${esc(motm.p.name)}</b><span>${esc(motm.team.name)} · ${esc(motm.line)}</span></div></div>` : ''}
       ${cs ? `<div class="motm cs"><div><span>Your career · ${esc(cs.line)}</span><b>+${cs.xp} XP${cs.ups.length ? ` · level ${cs.level}!` : ''}</b>${cs.ups.length ? `<span>${esc(cs.ups.join(' · '))}</span>` : ''}</div></div>` : ''}
@@ -1290,12 +1377,14 @@ export class Game {
     this.paused = true;
     const m = this.match;
     const canSim = !m.cfg.challenge && !m.cfg.nets;
+    const canDeclare = m.cfg.test && m.innings.length < 4 && !m.inn.closed && (m.cfg.twoPlayer || m.inn.batIdx === m.cfg.userTeam) && this.state === 'match';
     this.ui.modal(`<h3>Paused</h3><div class="cb"><div class="list two">
       <button class="li" data-act="resume"><b>Resume</b><span class="r">Esc</span></button>
       <button class="li" data-act="card"><b>Scorecard</b></button>
       <button class="li" data-act="cam"><b>Camera: ${this.s.camera === 'batter' ? 'Behind bat' : 'Broadcast'}</b><span class="r">switch</span></button>
       <button class="li" data-act="snd"><b>Sound: ${this.s.sound ? 'On' : 'Off'}</b><span class="r">switch</span></button>
-      ${canSim ? '<button class="li" data-act="simOver"><b>Simulate to end of over</b></button><button class="li" data-act="simInn"><b>Simulate this innings</b></button>' : ''}
+      ${canDeclare ? `<button class="li" data-act="declare"><b>Declare innings</b><span class="r">${m.inn.runs}/${m.inn.wkts}</span></button>` : ''}
+      ${canSim ? `<button class="li" data-act="simOver"><b>Simulate to end of over</b></button>${m.cfg.test ? '<button class="li" data-act="simDay"><b>Simulate to stumps</b></button>' : ''}<button class="li" data-act="simInn"><b>Simulate this innings</b></button>` : ''}
       ${m.cfg.nets ? '<button class="li" data-act="quit"><b>End nets session</b></button>'
     : m.cfg.userTeam == null ? '<button class="li" data-act="quit"><b>Quit to menu</b></button>'
       : '<button class="li" data-act="quit"><b>Save &amp; exit</b><span class="r">resume any time</span></button><button class="li" data-act="abandon"><b>Abandon match</b><span class="r">deletes the save</span></button>'}
@@ -1305,7 +1394,23 @@ export class Game {
       cam: () => { this.s.camera = this.s.camera === 'batter' ? 'broadcast' : 'batter'; this.w.settings.camera = this.s.camera; this.saveSettings(); this.pause(); },
       snd: () => { this.s.sound = !this.s.sound; this.au.setOn(this.s.sound); this.saveSettings(); this.pause(); },
       simOver: () => this.simNow(true),
+      simDay: () => this.simNow('day'),
       simInn: () => this.simNow(false),
+      declare: () => {
+        const lead = m.lead(), left = Math.floor(m.ballsLeftMatch() / 6);
+        this.ui.modal(`<h3>Declare?</h3><div class="cb"><p>${esc(m.inn.bat.name)} declare at <b style="color:#fff">${m.inn.runs}/${m.inn.wkts}</b>${lead != null ? `, ${lead >= 0 ? `leading by ${lead}` : `trailing by ${-lead}`}` : ''}, with ${left} overs left in the match. This can't be undone.</p></div><div class="cf"><button class="btn" data-act="no">Keep batting</button><button class="btn pri" data-act="yes">Declare</button></div>`, {
+          no: () => this.pause(),
+          yes: () => {
+            this.ui.closeModal(); this.paused = false; this.flow++;
+            this.resolving = true; this.play.phase = 'idle';
+            const dev = m.declare();
+            this.hud.update(m);
+            this.ui.banner('Declared', `${m.inn.bat.name} ${m.inn.runs}/${m.inn.wkts}d`, 'linear-gradient(90deg, transparent, rgba(0,105,92,.95) 15%, rgba(0,105,92,.95) 85%, transparent)');
+            if (dev.matchDone) { this.clearSave(); return this.endMatch(); }
+            this.inningsBreak();
+          },
+        });
+      },
       quit: () => { this.paused = false; if (m.cfg.mode === 'wc') this.worldCupHub(); else if (m.cfg.mode === 'league') this.leagueHub(); else this.home(); },
       abandon: () => {
         this.ui.modal(`<h3>Abandon match?</h3><div class="cb"><p>The saved progress for this match will be deleted.${m.cfg.mode === 'wc' ? ' Your World Cup fixture stays unplayed.' : m.cfg.mode === 'league' ? ' Your league fixture stays unplayed.' : ''}</p></div><div class="cf"><button class="btn" data-act="no">Keep playing</button><button class="btn red" data-act="yes">Abandon</button></div>`, {
@@ -1329,7 +1434,7 @@ export class Game {
     this.flow++;
     if (this.play.phase !== 'deadwait' && m.inn.thisOver.length === 0 && !untilOver && false) { /* noop */ }
     // discard the ball in progress
-    const ev = simulate(m, { untilOverEnd: untilOver });
+    const ev = simulate(m, { untilOverEnd: untilOver === true, untilDayEnd: untilOver === 'day' });
     this.hud.update(m);
     if (ev && ev.matchDone) this.clearSave(); else this.saveMatch();
     this.resolving = true;

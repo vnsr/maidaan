@@ -22,11 +22,12 @@ export function simBall(match) {
   const fmtW = match.cfg.overs >= 50 ? 0.75 : 1;
   let pW = 0.05 * (1 - d * 1.2) * (0.7 + aggr * 0.7) * (phase === 'death' ? 1.25 : 1) * (st.bat < 45 ? 1.8 : 1) * fmtW;
   if (inn.freeHit || noBall) pW = 0.004;
-  const p6 = 0.035 * (1 + d * 1.5) * (0.4 + aggr * 1.4) * (phase === 'death' ? 1.4 : phase === 'pp' ? 0.85 : 1);
-  const p4 = 0.12 * (1 + d * 1.2) * (0.6 + aggr * 0.7) * (phase === 'pp' ? 1.25 : 1);
-  const p2 = 0.08 * (0.8 + aggr * 0.4);
-  const p1 = 0.43 * (0.9 + (1 - aggr) * 0.15);
+  let p6 = 0.035 * (1 + d * 1.5) * (0.4 + aggr * 1.4) * (phase === 'death' ? 1.4 : phase === 'pp' ? 0.85 : 1);
+  let p4 = 0.12 * (1 + d * 1.2) * (0.6 + aggr * 0.7) * (phase === 'pp' ? 1.25 : 1);
+  let p2 = 0.08 * (0.8 + aggr * 0.4);
+  let p1 = 0.43 * (0.9 + (1 - aggr) * 0.15);
   const p3 = 0.006;
+  if (match.cfg.test) { pW *= 1.0; p1 *= 0.72; p2 *= 0.7; p4 *= 0.68; p6 *= 0.4; } // Test tempo
   const pDot = Math.max(0.05, 1 - (pW + p6 + p4 + p3 + p2 + p1));
   const r = weighted([['W', clamp(pW, 0.005, 0.35)], [6, clamp(p6, 0.001, 0.3)], [4, clamp(p4, 0.01, 0.35)], [3, p3], [2, p2], [1, p1], [0, pDot]]);
   const o = { ...base, noBall, legal: !noBall };
@@ -58,7 +59,7 @@ export function simBall(match) {
 }
 
 // Simulate until innings end (or the end of the current over if untilOverEnd)
-export function simulate(match, { untilOverEnd = false, maxBalls = 1e9 } = {}) {
+export function simulate(match, { untilOverEnd = false, untilDayEnd = false, maxBalls = 1e9 } = {}) {
   let n = 0, ev = null;
   while (n < maxBalls) {
     const inn = match.inn;
@@ -66,7 +67,10 @@ export function simulate(match, { untilOverEnd = false, maxBalls = 1e9 } = {}) {
     ev = match.apply(simBall(match));
     n++;
     if (ev.inningsDone || ev.matchDone) break;
+    // Test: an AI captain may declare at the end of an over
+    if (match.cfg.test && ev.overDone && match.inn.batIdx !== match.cfg.userTeam && match.aiShouldDeclare()) { ev = { ...match.declare(), overDone: true }; break; }
     if (untilOverEnd && ev.overDone) break;
+    if (untilDayEnd && ev.dayDone) break;
   }
   return ev;
 }
