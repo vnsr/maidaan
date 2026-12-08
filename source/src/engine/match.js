@@ -84,6 +84,7 @@ export class Match {
       const left = this.fmt.maxBowlerOvers - used;
       if (phase !== 'death' && bt.pace && p.bowl >= 84 && left <= 1 && oversLeft > 3) score -= 12;
       score += randn() * 4;
+      if (this.favor && p.id === this.favor) score += 30; // career bowler gets his overs
       if (score > bs) { bs = score; best = p; }
     }
     return best;

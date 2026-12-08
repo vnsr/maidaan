@@ -138,4 +138,20 @@ export const TEAMS = RAW.map((t, ti) => {
   return { ...t, idx: ti, players, batR, bowlR, ovr: Math.round(batR * 0.5 + bowlR * 0.5) };
 });
 
-export const teamByCode = (code) => TEAMS.find((t) => t.code === code);
+// franchise sides and the career player are registered at runtime
+const EXTRA = new Map();
+export function registerTeam(t) { EXTRA.set(t.code, t); return t; }
+export const teamByCode = (code) => TEAMS.find((t) => t.code === code) || EXTRA.get(code);
+const PIDX = new Map();
+for (const t of TEAMS) for (const p of t.players) PIDX.set(p.id, p);
+export function registerPlayer(p) { PIDX.set(p.id, p); return p; }
+export const playerById = (id) => PIDX.get(id);
+export const ALL_PLAYERS = () => [...PIDX.values()];
+export const SKINS = SKIN;
+// rating used for auctions and team strength
+export function playerRating(p) {
+  if (p.role === 'BWL') return p.bowl;
+  if (p.role === 'AR') return Math.round(Math.max(p.bat, p.bowl) * 0.6 + Math.min(p.bat, p.bowl) * 0.5);
+  if (p.role === 'WK') return Math.round(p.bat * 0.9 + 8);
+  return p.bat;
+}

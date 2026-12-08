@@ -224,8 +224,31 @@ export class Hud {
     this.isFocus = false; this.radarBig = false;
     ui.bind(el, {
       pause: () => game.pause(), card: () => game.showScorecard(), skipReplay: () => game.skipReplay(),
-      radar: () => { this.radarBig = !this.radarBig; this.radarEl.classList.toggle('big', this.radarBig); if (this.lastRadar) this.radar(this.lastRadar); },
+      radar: (a, el, e) => {
+        if (this.lastRadar && this.lastRadar.editable) { if (e && e.target && e.target.closest && e.target.closest('[data-done]')) game.endFieldEdit(); return; }
+        this.radarBig = !this.radarBig; this.radarEl.classList.toggle('big', this.radarBig); if (this.lastRadar) this.radar(this.lastRadar);
+      },
     });
+    // dragging fielders in the field editor
+    const svgPt = (e) => {
+      const svg = this.radarEl.querySelector('svg'); if (!svg) return null;
+      const m = svg.getScreenCTM(); if (!m) return null;
+      const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(m.inverse());
+      const d = this.lastRadar;
+      return { x: p.x * d.R.x + p.y * d.F.x, z: p.x * d.R.z + p.y * d.F.z };
+    };
+    this.radarEl.addEventListener('pointerdown', (e) => {
+      const c = e.target.closest && e.target.closest('[data-i]');
+      if (!c || !this.lastRadar || !this.lastRadar.editable) return;
+      e.preventDefault(); e.stopPropagation();
+      this.dragI = +c.dataset.i; try { this.radarEl.setPointerCapture(e.pointerId); } catch (er) { /* */ }
+    });
+    this.radarEl.addEventListener('pointermove', (e) => {
+      if (this.dragI == null) return;
+      const w = svgPt(e); if (w) game.onFieldDrag(this.dragI, w.x, w.z, false);
+    });
+    const up = (e) => { if (this.dragI == null) return; const w = svgPt(e); if (w) game.onFieldDrag(this.dragI, w.x, w.z, true); this.dragI = null; };
+    this.radarEl.addEventListener('pointerup', up); this.radarEl.addEventListener('pointercancel', () => { this.dragI = null; });
   }
   show(v) { this.ui.hudEl.classList.toggle('hide', !v); }
   setBig(on) { this.radarBig = on; this.radarEl.classList.toggle('big', on); if (this.lastRadar) this.radar(this.lastRadar); }
@@ -330,7 +353,8 @@ export class Hud {
       const u = U(f.x, f.z), v = Vv(f.x, f.z);
       const c = f.wk ? '#2bd2ff' : f.deep ? '#ffd23f' : '#ffffff';
       const lab = big && f.label && !d.special ? `<text x="${u.toFixed(1)}" y="${(v + 7.5).toFixed(1)}" fill="#e8eefc" font-size="5" text-anchor="middle" paint-order="stroke" stroke="#000" stroke-width="1.6">${esc(f.label)}</text>` : '';
-      return `<circle cx="${u.toFixed(1)}" cy="${v.toFixed(1)}" r="${big ? 3.4 : 5.2}" fill="${c}" stroke="#000" stroke-width="1.2"/>${lab}`;
+      const hit = d.editable && f.edit ? `<circle data-i="${f.idx}" cx="${u.toFixed(1)}" cy="${v.toFixed(1)}" r="9" fill="transparent" style="cursor:grab"/>` : '';
+      return `<circle cx="${u.toFixed(1)}" cy="${v.toFixed(1)}" r="${big ? (d.editable && f.edit ? 4.2 : 3.4) : 5.2}" fill="${c}" stroke="${d.editable && f.edit ? '#2bd2ff' : '#000'}" stroke-width="1.2"/>${lab}${hit}`;
     }).join('');
     const bu = U(d.bat.x, d.bat.z), bv = Vv(d.bat.x, d.bat.z);
     const ball = d.ball ? `<circle cx="${U(d.ball.x, d.ball.z).toFixed(1)}" cy="${Vv(d.ball.x, d.ball.z).toFixed(1)}" r="${big ? 2.6 : 3.4}" fill="#ff3b3b" stroke="#fff" stroke-width="1"/>` : '';
@@ -339,7 +363,7 @@ export class Hud {
       <path d="${circle}" fill="#2a8a3e" fill-opacity=".45" stroke="#fff" stroke-opacity=".6" stroke-width="1.2" stroke-dasharray="4 3"/>
       <rect x="-1.8" y="-11" width="3.6" height="22" fill="#d8c08a"/>
       <g clip-path="url(#rclip)">${sectors}</g>${fl}
-      <circle cx="${bu.toFixed(1)}" cy="${bv.toFixed(1)}" r="${big ? 3 : 4.5}" fill="#ff1fb4" stroke="#fff" stroke-width="1.4"/>${ball}</svg>${big ? `<small>${d.special ? 'Swipe toward a zone · ' : ''}gold = boundary riders · tap to close</small>` : ''}`;
+      <circle cx="${bu.toFixed(1)}" cy="${bv.toFixed(1)}" r="${big ? 3 : 4.5}" fill="#ff1fb4" stroke="#fff" stroke-width="1.4"/>${ball}</svg>${d.editable ? `<small>Drag fielders · gold = outside the circle (max ${d.maxOut}) <button class="done" data-done="1">Done</button></small>` : big ? `<small>${d.special ? 'Swipe toward a zone · ' : ''}gold = boundary riders · tap to close</small>` : ''}`;
   }
   replayTag(v) { this.replayEl.classList.toggle('hide', !v); }
   hawk(rows, title) {

@@ -43,7 +43,37 @@ export function keeperPos(pace) {
   return { x: 0, z: S_STUMPS_Z - (pace ? 13 : 1.25) };
 }
 
-export function makeField(preset, pace, offSign, powerplay) {
+// polar helpers for custom fields: th (deg, + = off side) and distance from the striker's stumps
+export function toPolar(x, z, offSign) { const dz = z - S_STUMPS_Z; return { th: Math.atan2(x * offSign, dz) / DEG, d: Math.hypot(x, dz) }; }
+export function fromPolar(th, d, offSign) {
+  const r = th * DEG, dx = offSign * Math.sin(r), dz = Math.cos(r);
+  const dist = clamp(d, 4, boundaryDist(0, S_STUMPS_Z, dx, dz) - 2.5);
+  return { x: dx * dist, z: S_STUMPS_Z + dz * dist };
+}
+export function nearestPos(th, d) {
+  let best = 'cover', bs = Infinity;
+  for (const [k, [pth, pd]] of Object.entries(POS)) {
+    const dd = pd === 'deep' ? 58 : pd;
+    let da = Math.abs(((th - pth + 540) % 360) - 180);
+    const sc = da * 0.9 + Math.abs(d - dd) * 1.2;
+    if (sc < bs) { bs = sc; best = k; }
+  }
+  return best;
+}
+export const maxOutside = (powerplay) => (powerplay ? 2 : 5);
+
+export function makeField(preset, pace, offSign, powerplay, custom) {
+  if (preset === 'custom' && custom && custom.length === 9) {
+    return custom.map((p) => { const w = fromPolar(p.th, p.d, offSign); return { ...w, key: nearestPos(p.th, p.d), deep: !inCircle(w.x, w.z) }; })
+      .map((p, i, arr) => p).filter(Boolean).reduce((acc, p) => {
+        const out = acc.filter((q) => !inCircle(q.x, q.z)).length;
+        if (!inCircle(p.x, p.z) && out >= maxOutside(powerplay)) {
+          const L = Math.hypot(p.x, p.z - S_STUMPS_Z), k = 24 / L;
+          acc.push({ ...p, x: p.x * k, z: S_STUMPS_Z + (p.z - S_STUMPS_Z) * k, deep: false });
+        } else acc.push(p);
+        return acc;
+      }, []);
+  }
   let set = FIELD_SETS[pace ? 'pace' : 'spin'][preset] || FIELD_SETS.pace.balanced;
   let pts = set.map((k) => posWorld(k, offSign));
   // fielding restrictions: max 2 outside the circle in powerplay, 5 otherwise

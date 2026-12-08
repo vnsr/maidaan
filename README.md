@@ -6,7 +6,10 @@ A 3D cricket game that runs in the browser on phones, tablets and PCs. It works 
 - **Special shots:** helicopter, scoop, ramp, reverse sweep, paddle sweep, slog sweep and the inside-out loft. Dance down the pitch to spinners, at the risk of being stumped.
 - **Clean batting screen:** while the ball is coming, only the score, a field map and a high-contrast pitch marker stay on screen. A timing bar after each shot shows how early or late you were.
 - **Bowl:** pick a delivery (swing, cutters, slower ball, yorker, bouncer, or the spin variations), place the marker for line and length, then time the release meter.
-- **Modes:** Quick Match (2/5/10/20 overs), World Cup (8 teams, groups, semi-finals, final), 8 Challenges, Nets and Watch AI.
+- **Modes:** Quick Match (2/5/10/20 overs), World Cup (8 teams, groups, semi-finals, final), 8 Challenges, Nets, 2 players on one screen, and Watch AI.
+- **Franchise league:** eight fictional clubs. As manager you bid in a player auction (100 cr for a squad of 12), then captain a 7-match season with semi-finals and a final. Seasons carry on with a new auction each year.
+- **Career:** create your own player, sign for a club and play only your own balls, batting and bowling, while the rest is simulated. Runs, wickets and wins earn XP that raises your ratings season after season.
+- **Captaincy:** a field editor (drag fielders on the map, with the circle restrictions enforced) and a choice of which end the fielders throw to.
 - **Presentation:** TV-style broadcast camera, replays, DRS ball-tracking for LBWs, day, sunset or floodlit night matches, crowd waves, commentary.
 - **Saves itself:** matches are saved after every ball, so you can close the game and resume later. World Cup progress, challenge stars and records are kept too.
 - **Tied games** go to a Super Over (one over, two wickets, repeated if still level).
@@ -47,13 +50,15 @@ Replace `index.html` with the new build, then change `VERSION` in `sw.js` (for e
 | Pick a delivery | tap a chip | 1–8 |
 | Line and length | drag the cyan marker | mouse or arrow keys |
 | Bowl, then release | **BOWL**, then tap in the green | Space, Space |
+| Custom field | **Field** until it says custom, then drag fielders on the map | F, then drag with the mouse |
+| Throw to keeper / bowler | **Keeper** / **Bowler** buttons while the batters run | click the buttons |
 | Pause | ⏸ | Esc |
 
 **Controller:** left stick aims, A drive, X loft, B block, LT push, Y special shot, RB run, LB send back, RT or D-pad ↑ charge, View toggles special shots, Menu pauses. In menus the D-pad moves, A selects, B goes back.
 
 ## Privacy
 
-Everything runs on the device. The match in progress, match records, World Cup progress and challenge stars are saved in the browser's local storage. Clearing the site's data in the browser deletes them. When the game is added to the home screen, Safari keeps this data even if the game isn't opened for a while. There's no tracking and no account. The only outside request is to Google Fonts for the typeface, which is optional.
+Everything runs on the device. The match in progress, match records, World Cup and league progress, your career player, custom fields and challenge stars are saved in the browser's local storage. Clearing the site's data in the browser deletes them. When the game is added to the home screen, Safari keeps this data even if the game isn't opened for a while. There's no tracking and no account. The only outside request is to Google Fonts for the typeface, which is optional.
 
 ## Build from source (optional)
 

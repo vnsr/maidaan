@@ -46,13 +46,13 @@ export class Play {
       runDecisionAt: Infinity, path: null, boundaryBound: false, wagon: null, dropped: false,
       aiShot: null, aiInputT: Infinity, leaveAnimDone: false, stumpsDown: { S: false, N: false },
       padChecked: false, wideChecked: false, zcState: null, graceUntil: 0, padPending: null, stumpsPending: false, appeal: false, firstField: null, abortedRun: false, walkedIn: false, lbwPendingT: 0,
-      charging: false, chargeEarly: false, chargeMoved: false, bowlerRead: false, regainAfter: 0, regainDone: false,
+      charging: false, chargeEarly: false, chargeMoved: false, bowlerRead: false, regainAfter: 0, regainDone: false, throwPref: null,
     });
     const rel = releasePoint(bw.bowlType);
     this.rel = rel;
     this.bodyX = rel.x * 2;
     // fielders
-    const pts = makeField(ctx.fieldPreset || 'balanced', bt.pace, this.offSign, ctx.powerplay);
+    const pts = makeField(ctx.fieldPreset || 'balanced', bt.pace, this.offSign, ctx.powerplay, ctx.customField);
     const others = ctx.fieldingXI.filter((p) => p !== bw && p !== wk);
     this.fielders = [];
     const sx = -this.offSign * 0.35, sz = -9.35;
@@ -774,6 +774,7 @@ export class Play {
       return { kind: 'throw', end: ends[0].d < ends[1].d * 1.6 ? 'S' : 'N', ret: true };
     }
     if (near) return { kind: 'hold' };
+    if (this.throwPref) return { kind: 'throw', end: this.throwPref };
     const best = ends[0].margin >= ends[1].margin ? ends[0] : ends[1];
     return { kind: 'throw', end: best.end, margin: best.margin };
   }
@@ -833,6 +834,19 @@ export class Play {
       this.finish();
     } else this.emit('safe', { end });
   }
+
+  // fielding side (user) picks which end the next throw goes to
+  setThrow(end) {
+    this.throwPref = end;
+    const b = this.ball, f = b.holder;
+    if (this.phase === 'live' && b.mode === 'held' && f && f.state === 'hold' && f.role === 'F' && this.runnersRunning()) {
+      f.state = 'windup'; f.windT = 0.22; f.throwTarget = { kind: 'throw', end };
+      f.setAnim('throw', 0, 0.75);
+      f.face = Math.atan2(0 - f.x, (end === 'S' ? S_STUMPS_Z : N_STUMPS_Z) - f.z);
+    }
+  }
+  // place a fielder (field editor)
+  moveFielder(f, x, z) { f.place(x, z); f.home = { x, z }; f.lookAt(-this.offSign * 0.35, -9.35); f.face = Math.atan2(-this.offSign * 0.35 - x, -9.35 - z); }
 
   // ---------------------------------------------------------------- running
   userRuns() { return this.ctx.userBats && !this.ctx.autoRun; }
